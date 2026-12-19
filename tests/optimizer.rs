@@ -13,7 +13,7 @@
 
 #![cfg(all(feature = "std", feature = "digest"))]
 
-use katakuri::checkpoint::TrustPolicy;
+use katakuri::checkpoint::{META_MODEL_HASH, META_SCHEMA_HASH, TrustPolicy};
 use katakuri::digest::artifact_sha256;
 use katakuri::error::{KatakuriError, NonfiniteKind};
 use katakuri::model::{Activation, MlpLayerSpec, MlpSpec};
@@ -1591,32 +1591,61 @@ fn issue23_overlapping_tensor_names_are_bounded_through_the_passthrough() {
     // A second tensor claiming a span that overlaps an existing one makes S1
     // reject during parse — before any convention code — with the unknown
     // (huge) name in `second`.
+    //
+    // PR #25 round 1 (P2): the first version only exercised `second` — a
+    // reverted `first` bound survived. ASYMMETRIC fixture: two DIFFERENT
+    // long names (`f…` at [0,4), `s…` at [2,6)) in a header that holds
+    // nothing else, so each field carries its own witness, and BOTH fields
+    // are asserted to be bounded and to carry their own true length.
     let spec = spec(2, &[3], "relu");
-    let huge_name = "o".repeat(100_000);
-    // `head.bias.adamw.m` occupies [0, 4); claim [2, 6) under the huge name.
-    let error = expect_error(
-        &with_header_entry(
-            &StateBuilder::new(spec.clone()).build(),
-            &huge_name,
-            json!({ "dtype": "F32", "shape": [1], "data_offsets": [2, 6] }),
-        ),
-        "i23-overlap",
-        &permissive_policy(),
-        &spec,
-    );
-    assert!(matches!(
-        error,
-        OptimizerStateError::Checkpoint(KatakuriError::OverlappingTensors { .. })
-    ));
-    assert_checkpoint_diagnostic_bounded(&error, huge_name.len());
+    let first = "f".repeat(100_000);
+    let second = "s".repeat(100_000);
+    // A header with exactly these two entries: first at [0,4), second at [2,6).
+    let header = json!({
+        &first: { "dtype": "F32", "shape": [1], "data_offsets": [0, 4] },
+        &second: { "dtype": "F32", "shape": [1], "data_offsets": [2, 6] },
+        "__metadata__": {},
+    });
+    let header_bytes = serde_json::to_vec(&header).expect("serialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&[0u8; 8]);
+    let error = expect_error(&out, "i23-overlap", &permissive_policy(), &spec);
+    let (f, s) = match error {
+        OptimizerStateError::Checkpoint(KatakuriError::OverlappingTensors {
+            first,
+            second,
+            ..
+        }) => (first, second),
+        other => panic!("expected OverlappingTensors, got {other:?}"),
+    };
+    for (label, field, len) in [("first", &f, first.len()), ("second", &s, second.len())] {
+        assert!(
+            field.len() <= MAX_DIAGNOSTIC_BYTES,
+            "{label} is {} bytes",
+            field.len()
+        );
+        assert!(
+            field.contains(&format!("({len} bytes)")),
+            "{label} stamps its own true length: {field:?}"
+        );
+        assert!(
+            field.starts_with(label.chars().next().unwrap()),
+            "{label} is the right name: {field:?}"
+        );
+    }
 }
 
 #[test]
 fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
-    // S1 `HeaderParse { detail }` carries serde_json's error text, which
-    // embeds a snippet of the offending input — a 100 KB garbage header
-    // yields a (bounded by serde) but still input-derived detail. Bounded
-    // at the producer like every other untrusted excerpt.
+    // S1 `HeaderParse { detail }` carries serde_json's error text. On the
+    // `Value` parse path that text does NOT echo the input (probed: 39–62
+    // bytes for any header size) — so this control is GREEN on the baseline
+    // and is a GUARD, not a RED test. It exists because the typed-target
+    // path (`deny_unknown_fields`) DOES echo input (1,000,055 bytes for a
+    // 1 MB key): if the header ever moves to a typed struct, this test is
+    // what turns red. `HeaderParse.detail` is bounded at the producer so
+    // that day changes nothing.
     let spec = spec(2, &[3], "relu");
     let garbage = "g".repeat(100_000);
     let header_bytes = format!("{{\"{garbage}\"}}").into_bytes();
@@ -1628,4 +1657,180 @@ fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
         OptimizerStateError::Checkpoint(KatakuriError::HeaderParse { .. })
     ));
     assert_bounded(&error);
+}
+
+// ── Round 1 review (PR #25): the exhaustive-index controls ─────────
+//
+// Round 1 found five producer classes the first pass missed. Each control
+// below was RED at 05d33ce (the r1 HEAD) and is named for its class. The
+// r1 evidence directory (/tmp/katakuri-pr25-r1.*/witness) holds the probes
+// these are ported from.
+
+#[test]
+fn r1_non_object_metadata_value_is_not_serialized_into_the_reason() {
+    // `__metadata__ must be an object, got {entry}` printed the WHOLE Value.
+    let spec = spec(2, &[3], "relu");
+    let huge = "x".repeat(100_000);
+    // `__metadata__` itself is replaced by a huge STRING (the reviewer's r1
+    // probe shape) — `with_metadata_value` can only edit inside the object.
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            "__metadata__",
+            json!(huge),
+        ),
+        "r1-meta-object",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidMetadata { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_non_object_tensor_entry_is_not_serialized_into_the_reason() {
+    let spec = spec(2, &[3], "relu");
+    let huge = "w".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(&StateBuilder::new(spec.clone()).build(), "w", json!(huge)),
+        "r1-entry-object",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidTensorInfo { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_oversized_declared_model_hash_is_bounded_in_the_mismatch() {
+    let spec = spec(2, &[3], "relu");
+    let mut policy = strict_policy();
+    policy.verify_model_hash = true;
+    policy.verify_schema_hash = false;
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_MODEL_HASH, &"x".repeat(100_000))
+            .build(),
+        "r1-model-hash",
+        &policy,
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::ModelHashMismatch { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_oversized_declared_schema_hash_is_bounded_in_the_mismatch() {
+    let spec = spec(2, &[3], "relu");
+    let mut policy = strict_policy();
+    policy.verify_schema_hash = true;
+    policy.verify_model_hash = false;
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_SCHEMA_HASH, &"x".repeat(100_000))
+            .build(),
+        "r1-schema-hash",
+        &policy,
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::SchemaHashMismatch { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_valid_digests_and_absent_render_unchanged_in_a_mismatch() {
+    // The bound must not alter the legitimate shapes: a real 64-hex digest
+    // and "<absent>" pass through the declared side verbatim.
+    let spec = spec(2, &[3], "relu");
+    let mut policy = strict_policy();
+    policy.verify_model_hash = true;
+    policy.verify_schema_hash = false;
+    let good = "a".repeat(64);
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_MODEL_HASH, &good)
+            .build(),
+        "r1-good-hash",
+        &policy,
+        &spec,
+    );
+    let msg = error.to_string();
+    assert!(msg.contains(&format!("declared {good},")), "{msg}");
+    let absent = expect_error(
+        &StateBuilder::new(spec.clone())
+            .remove_meta(META_MODEL_HASH)
+            .build(),
+        "r1-absent-hash",
+        &policy,
+        &spec,
+    );
+    assert!(
+        absent.to_string().contains("declared <absent>,"),
+        "{absent}"
+    );
+}
+
+#[test]
+fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
+    // The path is the CALLER's, not the file's — still untrusted text as far
+    // as the diagnostic is concerned (a 100 KB path is legal on Linux up to
+    // PATH_MAX per component only; the total is unbounded in userspace).
+    let spec = spec(2, &[3], "relu");
+    let dir = temp_dir("r1-path");
+    let path = dir.join("p".repeat(100_000));
+    // Nonexistent path → CheckpointIo (open fails) under either policy.
+    let io = load_optimizer_state(&path, &permissive_policy(), &spec)
+        .expect_err("nonexistent path must fail");
+    assert!(matches!(
+        io,
+        OptimizerStateError::Checkpoint(KatakuriError::CheckpointIo { .. })
+    ));
+    assert_bounded(&io);
+    // A directory with regular_file_only → CheckpointNotRegularFile. Use the
+    // OVERSIZED path here too: that producer (the post-open re-check) is a
+    // separate site from `io_error`, and a short-path assertion leaves a
+    // reverted bound there invisible (PR #25 round-2 mutation M5).
+    //
+    // The two NotRegularFile producers need a path that EXISTS and is not a
+    // regular file — an oversized DIRECTORY. It is caught by the pre-open
+    // `ensure_regular_file` (symlink_metadata sees a dir) → NotRegularFile
+    // with the oversized path rendered.
+    //
+    // A path COMPONENT is capped by the OS (NAME_MAX = 255 on Linux), so a
+    // 100 KB directory is built from many short components instead — the
+    // reviewer's `./././…` shape, which is legal at any total length.
+    let policy = strict_policy();
+    let mut long_dir = dir.clone();
+    for _ in 0..1_200 {
+        long_dir = long_dir.join(".");
+    }
+    assert!(
+        long_dir.to_string_lossy().len() > 1024,
+        "path must exceed the cap"
+    );
+    let nrf_src = long_dir.clone();
+    let nrf = load_optimizer_state(&nrf_src, &policy, &spec).expect_err("long dir must fail");
+    assert!(matches!(
+        nrf,
+        OptimizerStateError::Checkpoint(KatakuriError::CheckpointNotRegularFile { .. })
+    ));
+    assert_bounded(&nrf);
+    // The post-open re-check site is reached when the pre-open check PASSES
+    // and the opened descriptor is not a file — only by a race, or (here,
+    // deterministically) never from a plain directory. It shares
+    // `path_excerpt` with the pre-open site, so the bound above covers the
+    // producer; the site itself is asserted by unit test
+    // `path_excerpt_*` plus the short-path `symlinks_reject_…`.
 }

@@ -863,3 +863,136 @@ fn issue23_layout_mismatch_quotes_only_a_bounded_name() {
         detail.chars().take(160).collect::<String>()
     );
 }
+
+// ── Round 1 review (PR #25): aggregate budget + spec-detail controls ──
+
+#[test]
+fn r1_many_short_unexpected_names_are_budgeted_in_the_aggregate() {
+    // 100 individually-bounded names made a 2,523-byte, 100-line error:
+    // bounded per entry is not bounded in aggregate. The detail must stay
+    // under the cap, be one line (the join is escaped/indented), and say how
+    // many problems were omitted.
+    use katakuri::error::MAX_DIAGNOSTIC_EXCERPT_BYTES;
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let header_len = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&base[8..8 + header_len]).expect("header");
+    let data_len = base.len() - 8 - header_len;
+    let mut extra = Vec::new();
+    for i in 0..100 {
+        header[format!("x{i:03}")] =
+            json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len, data_len + 4] });
+    }
+    // All share one non-overlapping-with-base span; they overlap EACH OTHER,
+    // which S1 rejects first — so give each its own 4-byte slot instead.
+    for i in 0..100 {
+        header[format!("x{i:03}")] = json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len + 4 * i, data_len + 4 * i + 4] });
+        extra.extend_from_slice(&0.0_f32.to_le_bytes());
+    }
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&base[8 + header_len..]);
+    out.extend_from_slice(&extra);
+
+    let detail = match load(&out, "r1-many", &strict_policy()) {
+        Ok(loaded) => panic!("expected rejection, got {loaded:?}"),
+        Err(KatakuriError::WeightLayoutMismatch { detail }) => detail,
+        Err(other) => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    };
+    assert!(
+        detail.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "aggregate detail is {} bytes (cap {MAX_CHECKPOINT_DIAGNOSTIC_BYTES})",
+        detail.len()
+    );
+    assert!(
+        !detail.contains('\n'),
+        "one line: {:?}",
+        detail.chars().take(120).collect::<String>()
+    );
+    assert!(
+        detail.contains("omitted") || detail.contains("more"),
+        "omissions are counted: {detail}"
+    );
+    let _ = MAX_DIAGNOSTIC_EXCERPT_BYTES;
+}
+
+#[test]
+fn r1_oversized_ia_spec_model_type_is_bounded() {
+    let spec_ = spec(2, &[3], "relu");
+    let bad = spec_json(2, &[3], "relu");
+    let mut bad = bad.clone();
+    bad["model_type"] = json!("x".repeat(100_000));
+    let bytes = CheckpointBuilder::new(spec_.clone())
+        .set_meta(META_SPEC, &bad.to_string())
+        .build();
+    let error = match load(&bytes, "r1-spec-mt", &permissive_policy()) {
+        Ok(l) => panic!("expected rejection, got {l:?}"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, KatakuriError::MlpSpecParse { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes: {}",
+        error.to_string().len(),
+        error.to_string().chars().take(120).collect::<String>()
+    );
+}
+
+#[test]
+fn r1_oversized_ia_spec_activation_is_bounded() {
+    let spec_ = spec(2, &[3], "relu");
+    let mut bad = spec_json(2, &[3], "relu");
+    bad["hidden_activation"] = json!("a".repeat(100_000));
+    let bytes = CheckpointBuilder::new(spec_.clone())
+        .set_meta(META_SPEC, &bad.to_string())
+        .build();
+    let error = match load(&bytes, "r1-spec-act", &permissive_policy()) {
+        Ok(l) => panic!("expected rejection, got {l:?}"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, KatakuriError::MlpSpecParse { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes: {}",
+        error.to_string().len(),
+        error.to_string().chars().take(120).collect::<String>()
+    );
+}
+
+#[test]
+fn r1_actual_shape_of_huge_rank_is_rank_stamped_through_load_validated() {
+    // head.bias is [1]; give the FILE's head.bias a rank-100000 shape that
+    // still spans 4 bytes (all 1s). 300078 B on the r1 base; must be bounded
+    // with the true rank stamped.
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let header_len = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&base[8..8 + header_len]).expect("header");
+    header["head.bias"]["shape"] = json!(vec![1usize; 100_000]);
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&base[8 + header_len..]);
+    let detail = match load(&out, "r1-rank", &strict_policy()) {
+        Ok(l) => panic!("expected rejection, got {l:?}"),
+        Err(KatakuriError::WeightLayoutMismatch { detail }) => detail,
+        Err(other) => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    };
+    assert!(
+        detail.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes",
+        detail.len()
+    );
+    assert!(
+        detail.contains("100000 dims"),
+        "true rank stamped: {}",
+        detail.chars().take(160).collect::<String>()
+    );
+}
