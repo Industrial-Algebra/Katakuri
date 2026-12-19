@@ -47,7 +47,7 @@
 //! [`MlpSpec::expected_tensors`]: crate::model::MlpSpec::expected_tensors
 
 use crate::digest::artifact_sha256;
-use crate::error::{KatakuriError, NonfiniteKind};
+use crate::error::{KatakuriError, NonfiniteKind, bounded_excerpt, shape_excerpt};
 use crate::manifest::{
     DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
 };
@@ -385,11 +385,17 @@ pub(crate) fn check_metadata_convention(
                 let len = value.len();
                 // Comparisons only: `len == 0 || len > MAX`.
                 if len == 0 || len > MAX_PROVENANCE_BYTES {
-                    return Err(KatakuriError::ProvenanceMalformed { key: key.clone() });
+                    return Err(KatakuriError::ProvenanceMalformed {
+                        key: bounded_excerpt(key),
+                    });
                 }
             }
             _ if key.starts_with(IA_PREFIX) => {
-                return Err(KatakuriError::UnknownIaMetadata { key: key.clone() });
+                // Issue #23: the key is untrusted header text (a ~100 KB
+                // `ia.*` key is legal safetensors) — quote an excerpt.
+                return Err(KatakuriError::UnknownIaMetadata {
+                    key: bounded_excerpt(key),
+                });
             }
             _ => {}
         }
@@ -407,6 +413,7 @@ fn validate_layout(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), Katak
     for (name, shape) in &expected {
         match parsed.tensor(name) {
             Ok(tensor) => {
+                let name = bounded_excerpt(name);
                 if tensor.dtype() != Dtype::F32 {
                     problems.push(format!(
                         "tensor '{name}': wrong dtype (expected F32, found {:?})",
@@ -415,18 +422,26 @@ fn validate_layout(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), Katak
                 }
                 if tensor.shape() != shape.as_slice() {
                     problems.push(format!(
-                        "tensor '{name}': wrong shape (expected {shape:?}, found {:?})",
-                        tensor.shape()
+                        "tensor '{name}': wrong shape (expected {}, found {})",
+                        shape_excerpt(shape),
+                        shape_excerpt(tensor.shape())
                     ));
                 }
             }
-            Err(_) => problems.push(format!("missing tensor '{name}' (expected {shape:?})")),
+            // The expected name/shape here are the spec's own (grammar-bounded
+            // for parsed specs) — but the invariant is provenance-free.
+            Err(_) => problems.push(format!(
+                "missing tensor '{}' (expected {})",
+                bounded_excerpt(name),
+                shape_excerpt(shape)
+            )),
         }
     }
 
     for name in parsed.names() {
         if !expected_names.contains(name) {
-            problems.push(format!("unexpected tensor '{name}'"));
+            // Issue #23: an unknown header key is untrusted text.
+            problems.push(format!("unexpected tensor '{}'", bounded_excerpt(name)));
         }
     }
 
@@ -460,7 +475,7 @@ fn scan_nonfinite(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), Kataku
                 continue;
             };
             return Err(KatakuriError::NonfiniteTensorValue {
-                tensor: name,
+                tensor: bounded_excerpt(&name),
                 which,
             });
         }

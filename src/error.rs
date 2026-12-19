@@ -10,6 +10,86 @@
 
 use thiserror::Error;
 
+/// Largest number of **input** bytes of untrusted text a diagnostic quotes.
+///
+/// Bounded-diagnostics doctrine (PR #22 round 1; extended to every S1/S5
+/// producer by issue #23): a rejection never copies an unbounded input just
+/// to say "rejected". Metadata keys and values, tensor names, dtype strings
+/// and header field names come straight out of the file, and a safetensors
+/// header is allowed to be 100 MB — quoting one verbatim turns a one-line
+/// rejection into a one-line rejection's opposite — and, through the
+/// optimizer convention's transparent `OptimizerStateError::Checkpoint`
+/// passthrough (feature `digest`), an unbounded one. (Plain code spans, not
+/// intra-links: this module compiles under every feature combination and the
+/// optimizer module does not.)
+pub const MAX_DIAGNOSTIC_EXCERPT_BYTES: usize = 64;
+
+/// Largest shape rank rendered into a diagnostic.
+///
+/// S1 does not bound a shape's rank — `[1, 1, … 1]` (100,000 dims) is a legal
+/// shape with a 4-byte span — so `{:?}` of an untrusted shape is as unbounded
+/// as an untrusted string. Rendered shapes keep at most this many dims and
+/// stamp the true rank.
+pub const MAX_DIAGNOSTIC_SHAPE_DIMS: usize = 8;
+
+/// Render a shape for a diagnostic: at most [`MAX_DIAGNOSTIC_SHAPE_DIMS`]
+/// dims, with the true rank stamped when truncated (`[1, 1, ...] (100000
+/// dims)`). Short shapes render exactly as `{:?}` renders them.
+#[must_use]
+pub fn shape_excerpt(shape: &[usize]) -> String {
+    let shown = shape.len().min(MAX_DIAGNOSTIC_SHAPE_DIMS);
+    let mut out = String::with_capacity(8 * 8 + 24);
+    out.push('[');
+    for (index, dim) in shape[..shown].iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&dim.to_string());
+    }
+    if shape.len() > shown {
+        let tail = format!(", ...] ({} dims)", shape.len());
+        out.push_str(&tail);
+    } else {
+        out.push(']');
+    }
+    out
+}
+
+/// Render untrusted text for a diagnostic.
+///
+/// At most [`MAX_DIAGNOSTIC_EXCERPT_BYTES`] input bytes are kept (truncated on
+/// a UTF-8 boundary, so multi-byte characters are never split), control
+/// characters are escaped so a diagnostic stays one line, and a truncated
+/// excerpt is stamped with the input's true byte length. Short printable
+/// input is returned unchanged.
+///
+/// Bounded output: escaping can expand one control character to as much as
+/// `\u{10ffff}`, so the result is at most
+/// `MAX_DIAGNOSTIC_EXCERPT_BYTES × 10 + ~32` bytes.
+///
+/// This is the crate-wide helper; the `optimizer` module re-exports it so
+/// the optimizer convention's documented surface
+/// (`katakuri::optimizer::bounded_excerpt`) is unchanged.
+#[must_use]
+pub fn bounded_excerpt(text: &str) -> String {
+    let (kept, truncated) = if text.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES {
+        (text, false)
+    } else {
+        let mut end = MAX_DIAGNOSTIC_EXCERPT_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (&text[..end], true)
+    };
+    let mut out = String::with_capacity(kept.len() + 32);
+    out.extend(kept.chars().flat_map(char::escape_debug));
+    if truncated {
+        let true_len = format!("... ({} bytes)", text.len());
+        out.push_str(&true_len);
+    }
+    out
+}
+
 /// The error type for every fallible Katakuri operation.
 #[derive(Debug, Error)]
 pub enum KatakuriError {

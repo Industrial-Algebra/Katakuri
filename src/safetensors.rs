@@ -34,7 +34,7 @@
 //! [`SafeTensors::upload_to_device`] moves a tensor's bytes into a
 //! `zunesha::Buffer`.
 
-use crate::error::KatakuriError;
+use crate::error::{KatakuriError, bounded_excerpt};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -237,7 +237,10 @@ impl<'a> SafeTensors<'a> {
         let header_end = 8 + usize::try_from(header_len).expect("bounded by len");
         let header: Value = serde_json::from_slice(&bytes[8..header_end]).map_err(|e| {
             KatakuriError::HeaderParse {
-                detail: e.to_string(),
+                // `Value`'s parse errors do not echo input (issue #23 probe:
+                // 39–50 bytes whatever the header) — bounded anyway, so the
+                // invariant holds if the parse target ever changes.
+                detail: bounded_excerpt(&e.to_string()),
             }
         })?;
         let map = header.as_object().ok_or(KatakuriError::HeaderNotAnObject)?;
@@ -254,7 +257,7 @@ impl<'a> SafeTensors<'a> {
                     })?;
                 for (k, v) in obj {
                     let s = v.as_str().ok_or_else(|| KatakuriError::InvalidMetadata {
-                        reason: format!("__metadata__[{k}] must be a string"),
+                        reason: format!("__metadata__[{}] must be a string", bounded_excerpt(k)),
                     })?;
                     metadata.insert(k.clone(), s.to_string());
                 }
@@ -305,7 +308,7 @@ impl<'a> SafeTensors<'a> {
             .tensors
             .get(name)
             .ok_or_else(|| KatakuriError::TensorNotFound {
-                name: name.to_string(),
+                name: bounded_excerpt(name),
             })?;
         let (start, end) = meta.data_offsets;
         Ok(Tensor {
@@ -359,32 +362,32 @@ fn parse_tensor_entry(
     let obj = entry
         .as_object()
         .ok_or_else(|| KatakuriError::InvalidTensorInfo {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             reason: format!("entry must be an object, got {entry}"),
         })?;
     for key in obj.keys() {
         if key != "dtype" && key != "shape" && key != "data_offsets" {
             return Err(KatakuriError::InvalidTensorInfo {
-                tensor: name.to_string(),
-                reason: format!("unknown field '{key}'"),
+                tensor: bounded_excerpt(name),
+                reason: format!("unknown field '{}'", bounded_excerpt(key)),
             });
         }
     }
 
     let dtype_str = obj.get("dtype").and_then(Value::as_str).ok_or_else(|| {
         KatakuriError::InvalidTensorInfo {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             reason: "missing or non-string 'dtype'".to_string(),
         }
     })?;
     let dtype = Dtype::parse(dtype_str).ok_or_else(|| KatakuriError::InvalidDtype {
-        tensor: name.to_string(),
-        dtype: dtype_str.to_string(),
+        tensor: bounded_excerpt(name),
+        dtype: bounded_excerpt(dtype_str),
     })?;
 
     let shape_v = obj.get("shape").and_then(Value::as_array).ok_or_else(|| {
         KatakuriError::InvalidTensorInfo {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             reason: "missing or non-array 'shape'".to_string(),
         }
     })?;
@@ -394,7 +397,7 @@ fn parse_tensor_entry(
             .as_u64()
             .and_then(|d| usize::try_from(d).ok())
             .ok_or_else(|| KatakuriError::InvalidTensorInfo {
-                tensor: name.to_string(),
+                tensor: bounded_excerpt(name),
                 reason: "shape dims must be non-negative integers".to_string(),
             })?;
         shape.push(d);
@@ -404,12 +407,12 @@ fn parse_tensor_entry(
         .get("data_offsets")
         .and_then(Value::as_array)
         .ok_or_else(|| KatakuriError::InvalidTensorInfo {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             reason: "missing or non-array 'data_offsets'".to_string(),
         })?;
     if offs.len() != 2 {
         return Err(KatakuriError::InvalidTensorInfo {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             reason: "data_offsets must have exactly two entries".to_string(),
         });
     }
@@ -417,14 +420,14 @@ fn parse_tensor_entry(
         |v: &Value| -> Option<usize> { v.as_u64().and_then(|x| usize::try_from(x).ok()) };
     let (Some(start), Some(end)) = (to_usize(&offs[0]), to_usize(&offs[1])) else {
         return Err(KatakuriError::InvalidTensorInfo {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             reason: "data_offsets entries must be non-negative integers".to_string(),
         });
     };
 
     if start > end || end > data_len {
         return Err(KatakuriError::OffsetOutOfBounds {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             start,
             end,
             data_len,
@@ -432,12 +435,12 @@ fn parse_tensor_entry(
     }
 
     let expected = span_for(&shape, dtype).ok_or_else(|| KatakuriError::SizeOverflow {
-        tensor: name.to_string(),
+        tensor: bounded_excerpt(name),
     })?;
     let found = u64::try_from(end - start).unwrap_or(u64::MAX);
     if expected != found {
         return Err(KatakuriError::SizeMismatch {
-            tensor: name.to_string(),
+            tensor: bounded_excerpt(name),
             expected,
             found,
         });
@@ -465,8 +468,8 @@ fn validate_no_overlap(tensors: &BTreeMap<String, TensorMeta>) -> Result<(), Kat
         let (next_name, next_start, _) = pair[1];
         if next_start < prev_end {
             return Err(KatakuriError::OverlappingTensors {
-                first: prev_name.to_string(),
-                second: next_name.to_string(),
+                first: bounded_excerpt(prev_name),
+                second: bounded_excerpt(next_name),
                 offset: next_start,
             });
         }

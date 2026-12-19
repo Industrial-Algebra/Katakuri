@@ -82,6 +82,9 @@ use crate::checkpoint::{
 };
 use crate::digest::artifact_sha256;
 use crate::error::{KatakuriError, NonfiniteKind};
+pub use crate::error::{
+    MAX_DIAGNOSTIC_EXCERPT_BYTES, MAX_DIAGNOSTIC_SHAPE_DIMS, bounded_excerpt, shape_excerpt,
+};
 use crate::model::MlpSpec;
 use crate::safetensors::{Dtype, SafeTensors};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,15 +117,6 @@ pub const OPTIMIZER_ADAMW: &str = "adamw";
 /// The one convention version this module validates.
 pub const OPTIMIZER_STATE_VERSION: u32 = 1;
 
-/// Byte cap on untrusted text quoted into a diagnostic (the
-/// `MAX_DIAGNOSTIC_NAME_BYTES` doctrine: a rejection never copies an
-/// unbounded input just to say "rejected").
-///
-/// Metadata values and tensor names come straight out of the file, and a
-/// safetensors header is allowed to be 100 MB. Quoting one verbatim turns a
-/// one-line rejection into a 100 KB allocation (PR #22 round 1, P2a).
-pub const MAX_DIAGNOSTIC_EXCERPT_BYTES: usize = 64;
-
 /// Largest number of names rendered into a diagnostic list.
 ///
 /// A missing-name list is *not* spec-grammar-bounded: [`MlpSpec`]'s fields
@@ -130,68 +124,6 @@ pub const MAX_DIAGNOSTIC_EXCERPT_BYTES: usize = 64;
 /// 20,002 parameters (PR #22 round 2). Lists are therefore capped at this
 /// many entries and stamped with the true remainder.
 pub const MAX_DIAGNOSTIC_NAME_LIST: usize = 4;
-
-/// Largest shape rank rendered into a diagnostic.
-///
-/// S1 does not bound a shape's rank — `[1, 1, … 1]` (100,000 dims) is a legal
-/// shape with a 4-byte span — so `{:?}` of an untrusted shape is as unbounded
-/// as an untrusted string. Rendered shapes keep at most this many dims and
-/// stamp the true rank.
-pub const MAX_DIAGNOSTIC_SHAPE_DIMS: usize = 8;
-
-/// Render untrusted text for a diagnostic.
-///
-/// At most [`MAX_DIAGNOSTIC_EXCERPT_BYTES`] input bytes are kept (truncated on
-/// a UTF-8 boundary, so multi-byte characters are never split), control
-/// characters are escaped so a diagnostic stays one line, and a truncated
-/// excerpt is stamped with the input's true byte length. Short printable
-/// input is returned unchanged.
-///
-/// Bounded output: escaping can expand one control character to as much as
-/// `\u{10ffff}`, so the result is at most
-/// `MAX_DIAGNOSTIC_EXCERPT_BYTES × 10 + ~32` bytes.
-#[must_use]
-pub fn bounded_excerpt(text: &str) -> String {
-    let (kept, truncated) = if text.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES {
-        (text, false)
-    } else {
-        let mut end = MAX_DIAGNOSTIC_EXCERPT_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        (&text[..end], true)
-    };
-    let mut out = String::with_capacity(kept.len() + 32);
-    out.extend(kept.chars().flat_map(char::escape_debug));
-    if truncated {
-        let true_len = format!("... ({} bytes)", text.len());
-        out.push_str(&true_len);
-    }
-    out
-}
-
-/// Render a shape for a diagnostic: at most [`MAX_DIAGNOSTIC_SHAPE_DIMS`]
-/// dims, with the true rank stamped when truncated (`[1, 1, ...] (100000
-/// dims)`). Short shapes render exactly as `{:?}` renders them.
-#[must_use]
-pub fn shape_excerpt(shape: &[usize]) -> String {
-    let shown = shape.len().min(MAX_DIAGNOSTIC_SHAPE_DIMS);
-    let mut out = String::with_capacity(8 * 8 + 24);
-    out.push('[');
-    for (index, dim) in shape[..shown].iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&dim.to_string());
-    }
-    if shape.len() > shown {
-        let tail = format!(", ...] ({} dims)", shape.len());
-        out.push_str(&tail);
-    } else {
-        out.push(']');
-    }
-    out
-}
 
 /// Render a list of names for a diagnostic: at most
 /// [`MAX_DIAGNOSTIC_NAME_LIST`] entries, each bounded by [`bounded_excerpt`],
