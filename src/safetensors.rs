@@ -39,16 +39,16 @@ use serde_json::Value;
 
 /// The JSON kind of a value, for a diagnostic — WITHOUT serializing the
 /// value (PR #25 round 1, P1: `got {entry}` printed a 100 KB string).
-/// Containers report their element count, never their contents.
-fn json_kind(value: &Value) -> &'static str {
+/// Scalars report their kind; containers report their kind and element
+/// COUNT (a bounded number), never their contents.
+fn json_kind(value: &Value) -> String {
     match value {
-        Value::Null => "null",
-        Value::Bool(true) => "true",
-        Value::Bool(false) => "false",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(_) => "a number".to_string(),
+        Value::String(_) => "a string".to_string(),
+        Value::Array(a) => format!("an array of {} elements", a.len()),
+        Value::Object(o) => format!("an object of {} keys", o.len()),
     }
 }
 use std::collections::BTreeMap;
@@ -495,6 +495,7 @@ fn validate_no_overlap(tensors: &BTreeMap<String, TensorMeta>) -> Result<(), Kat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::MAX_DIAGNOSTIC_EXCERPT_BYTES;
     use serde_json::{Value, json};
 
     fn build_file(header: &Value, data: &[u8]) -> Vec<u8> {
@@ -632,6 +633,233 @@ mod tests {
         let md = st.metadata();
         assert_eq!(md.get("format"), Some(&"pt".to_string()));
         assert_eq!(md.get("source"), Some(&"katakuri-test".to_string()));
+    }
+
+    // ── Issue #23: every S1 name/dtype/field producer, FIELD-level ─────
+    //
+    // PR #25 round 2 (P2): reverting individual S1 name bounds survived the
+    // whole digest suite — the loader-level controls assert the Display is
+    // bounded, and a Display can be bounded by ANOTHER field. These assert
+    // each FIELD, so a reverted bound at one site fails exactly its own
+    // test. 100 KB adversarial text at every site.
+
+    /// A 100 KB name, bounded: 64 kept + "... (100000 bytes)".
+    fn assert_bounded_field(field: &str, label: &str) {
+        assert!(
+            field.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES + 32,
+            "{label} is {} bytes: {:?}",
+            field.len(),
+            field.chars().take(80).collect::<String>()
+        );
+        assert!(
+            field.contains("(100000 bytes)"),
+            "{label} stamps the true length: {field:?}"
+        );
+    }
+
+    #[test]
+    fn issue23_invalid_dtype_bounds_both_fields() {
+        let huge = "t".repeat(100_000);
+        let header =
+            json!({ &huge: {"dtype": "D".repeat(100_000), "shape": [1], "data_offsets": [0, 0]} });
+        let bytes = build_file(&header, &[]);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::InvalidDtype { tensor, dtype }) => {
+                assert_bounded_field(&tensor, "InvalidDtype.tensor");
+                assert_bounded_field(&dtype, "InvalidDtype.dtype");
+            }
+            other => panic!("expected InvalidDtype, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue23_invalid_tensor_info_bounds_name_and_field_key() {
+        let huge = "t".repeat(100_000);
+        // unknown field → reason quotes the FIELD key
+        let header = json!({ &huge: {"dtype": "F32", "shape": [1], "data_offsets": [0, 0], &"f".repeat(100_000): 0} });
+        let bytes = build_file(&header, &[]);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::InvalidTensorInfo { tensor, reason }) => {
+                assert_bounded_field(&tensor, "InvalidTensorInfo.tensor");
+                assert!(
+                    reason.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES + 48,
+                    "reason is {} bytes",
+                    reason.len()
+                );
+                assert!(
+                    reason.contains("(100000 bytes)"),
+                    "field key stamped: {reason:?}"
+                );
+            }
+            other => panic!("expected InvalidTensorInfo, got {other:?}"),
+        }
+        // missing dtype → tensor name still bounded
+        let header = json!({ &huge: {"shape": [1], "data_offsets": [0, 0]} });
+        let bytes = build_file(&header, &[]);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::InvalidTensorInfo { tensor, .. }) => {
+                assert_bounded_field(&tensor, "InvalidTensorInfo.tensor (missing dtype)");
+            }
+            other => panic!("expected InvalidTensorInfo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue23_invalid_metadata_bounds_the_metadata_key() {
+        let huge = "m".repeat(100_000);
+        let header = json!({ "__metadata__": { &huge: 7 } });
+        let bytes = build_file(&header, &[]);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::InvalidMetadata { reason }) => {
+                assert!(
+                    reason.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES + 64,
+                    "reason is {} bytes",
+                    reason.len()
+                );
+                assert!(
+                    reason.contains("(100000 bytes)"),
+                    "metadata key stamped: {reason:?}"
+                );
+            }
+            other => panic!("expected InvalidMetadata, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue23_overlapping_tensors_bounds_both_names_in_fields() {
+        let a = "a".repeat(100_000);
+        let b = "b".repeat(100_000);
+        let header = json!({
+            &a: {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+            &b: {"dtype": "F32", "shape": [1], "data_offsets": [2, 6]},
+        });
+        let bytes = build_file(&header, &[0u8; 8]);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::OverlappingTensors { first, second, .. }) => {
+                assert_bounded_field(&first, "OverlappingTensors.first");
+                assert_bounded_field(&second, "OverlappingTensors.second");
+                assert!(
+                    first.starts_with('a') && second.starts_with('b'),
+                    "each field is its own name"
+                );
+            }
+            other => panic!("expected OverlappingTensors, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue23_tensor_not_found_bounds_the_requested_name() {
+        let bytes = build_file(
+            &json!({"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}),
+            &[0u8; 4],
+        );
+        let st = SafeTensors::parse(&bytes).expect("parse");
+        match st.tensor(&"n".repeat(100_000)) {
+            Err(KatakuriError::TensorNotFound { name }) => {
+                assert_bounded_field(&name, "TensorNotFound.name")
+            }
+            other => panic!("expected TensorNotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue23_header_parse_detail_is_bounded_in_field() {
+        let garbage = "{\"".to_string() + &"g".repeat(100_000);
+        let hb = garbage.into_bytes();
+        let mut bytes = (hb.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&hb);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::HeaderParse { detail }) => {
+                assert!(
+                    detail.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES + 32,
+                    "detail is {} bytes",
+                    detail.len()
+                );
+            }
+            other => panic!("expected HeaderParse, got {other:?}"),
+        }
+    }
+
+    /// Every constant-reason `InvalidTensorInfo` branch, each with a header
+    /// entry that triggers it under a 100 KB tensor name (PR #25 round 2,
+    /// P2: these eleven bounds had no witness — a reverted one survived).
+    #[test]
+    fn issue23_every_tensor_info_branch_bounds_the_name() {
+        let huge = "t".repeat(100_000);
+        let cases: Vec<(&str, Value)> = vec![
+            ("entry must be an object", json!(0)),
+            (
+                "missing or non-string 'dtype'",
+                json!({"shape": [1], "data_offsets": [0, 0]}),
+            ),
+            (
+                "missing or non-array 'shape'",
+                json!({"dtype": "F32", "data_offsets": [0, 0]}),
+            ),
+            (
+                "shape dims must be non-negative",
+                json!({"dtype": "F32", "shape": [-1], "data_offsets": [0, 0]}),
+            ),
+            (
+                "missing or non-array 'data_offsets'",
+                json!({"dtype": "F32", "shape": [1]}),
+            ),
+            (
+                "exactly two entries",
+                json!({"dtype": "F32", "shape": [1], "data_offsets": [0]}),
+            ),
+            (
+                "non-negative integers",
+                json!({"dtype": "F32", "shape": [1], "data_offsets": [-1, 0]}),
+            ),
+        ];
+        for (needle, entry) in cases {
+            let header = json!({ &huge: entry });
+            let bytes = build_file(&header, &[]);
+            match SafeTensors::parse(&bytes) {
+                Err(KatakuriError::InvalidTensorInfo { tensor, reason }) => {
+                    assert!(
+                        reason.contains(needle),
+                        "row {:?} hit the wrong branch: {reason:?}",
+                        needle
+                    );
+                    assert_bounded_field(&tensor, &format!("InvalidTensorInfo.tensor [{needle}]"));
+                }
+                other => panic!("row {needle:?}: expected InvalidTensorInfo, got {other:?}"),
+            }
+        }
+        // The branches past the entry checks need a VALID entry that fails
+        // later: offsets beyond the data region.
+        {
+            let header = json!({ &huge: {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]} });
+            let bytes = build_file(&header, &[]);
+            match SafeTensors::parse(&bytes) {
+                Err(KatakuriError::OffsetOutOfBounds { tensor, .. }) => {
+                    assert_bounded_field(&tensor, "OffsetOutOfBounds.tensor");
+                }
+                other => panic!("expected OffsetOutOfBounds, got {other:?}"),
+            }
+        }
+        // SizeMismatch: a 1-element F32 shape with an 8-byte span.
+        let header = json!({ &huge: {"dtype": "F32", "shape": [1], "data_offsets": [0, 8]} });
+        let bytes = build_file(&header, &[0u8; 8]);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::SizeMismatch { tensor, .. }) => {
+                assert_bounded_field(&tensor, "SizeMismatch.tensor")
+            }
+            other => panic!("expected SizeMismatch, got {other:?}"),
+        }
+        // SizeOverflow: shape×dtype overflows u64 (three u32-sized dims).
+        let big = u32::MAX as u64;
+        let header =
+            json!({ &huge: {"dtype": "F64", "shape": [big, big, big], "data_offsets": [0, 0]} });
+        let bytes = build_file(&header, &[]);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::SizeOverflow { tensor }) => {
+                assert_bounded_field(&tensor, "SizeOverflow.tensor")
+            }
+            other => panic!("expected SizeOverflow, got {other:?}"),
+        }
     }
 
     // ── Tensor-entry rejection ───────────────────────────────────

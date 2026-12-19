@@ -13,7 +13,7 @@
 
 #![cfg(all(feature = "std", feature = "digest"))]
 
-use katakuri::checkpoint::{META_MODEL_HASH, META_SCHEMA_HASH, TrustPolicy};
+use katakuri::checkpoint::{META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, TrustPolicy};
 use katakuri::digest::artifact_sha256;
 use katakuri::error::{KatakuriError, NonfiniteKind};
 use katakuri::model::{Activation, MlpLayerSpec, MlpSpec};
@@ -1833,4 +1833,50 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // `path_excerpt` with the pre-open site, so the bound above covers the
     // producer; the site itself is asserted by unit test
     // `path_excerpt_*` plus the short-path `symlinks_reject_…`.
+}
+
+// ── Round 2 review (PR #25): public helper rendered-byte budget ─────
+
+#[test]
+fn r2_name_list_excerpt_is_bounded_in_rendered_bytes() {
+    // 4 names of 64 control chars: each excerpt expands ~6x → 1,542 bytes.
+    let ctrl = "\u{1f}".repeat(64);
+    let out = name_list_excerpt(&[ctrl.as_str(); 4]);
+    assert!(out.len() <= MAX_DIAGNOSTIC_BYTES, "{} bytes", out.len());
+    // the omitted entries are still COUNTED
+    assert!(out.contains("more"), "{out}");
+    // and a plain short list is unchanged (the common case)
+    assert_eq!(name_list_excerpt(&["a", "b"]), "a, b");
+}
+
+// ── Round 2 review (PR #25): P3 — the stamped length is the ORIGINAL's ────
+
+#[test]
+fn r2_malformed_spec_stamp_reports_the_original_input_length_not_an_intermediate() {
+    // model.rs bounds the offending value into MlpSpecParse.detail with its
+    // true length; re-bounding that detail in optimizer.rs stamped the
+    // INTERMEDIATE length (165) instead of the original (100000).
+    let spec = spec(2, &[3], "relu");
+    let mut bad = spec_json(2, &[3], "relu");
+    bad["model_type"] = json!("x".repeat(100_000));
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_SPEC, &bad.to_string())
+            .build(),
+        "r2-double-bound",
+        &permissive_policy(),
+        &spec,
+    );
+    let detail = match &error {
+        OptimizerStateError::MalformedSpecMetadata { detail } => detail.clone(),
+        other => panic!("expected MalformedSpecMetadata, got {other:?}"),
+    };
+    assert!(
+        detail.contains("(100000 bytes)"),
+        "ORIGINAL length: {detail}"
+    );
+    assert!(
+        !detail.contains("(165 bytes)"),
+        "no intermediate stamp: {detail}"
+    );
 }

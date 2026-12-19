@@ -216,46 +216,81 @@ nor a shape's rank (`[1, 1, …]` with 100,000 dims is a legal shape with a
 | shape | `shape_excerpt`: ≤ `MAX_DIAGNOSTIC_SHAPE_DIMS` (8) dims, true rank stamped when truncated |
 | list of names | `name_list_excerpt`: ≤ `MAX_DIAGNOSTIC_NAME_LIST` (4) entries, each bounded, then `... and N more` with the true remainder |
 
-All three helpers are public: consumers writing their own diagnostics against
-this convention use the same caps rather than inventing their own. Since
-issue #23 they live in `katakuri::error` (feature-free, so S1 and the
-checkpoint loader can bound at the source) and are re-exported here — the
-`katakuri::optimizer::{bounded_excerpt, shape_excerpt, MAX_DIAGNOSTIC_…}`
-surface is unchanged.
+**Where the helpers live.** Since issue #23, `bounded_excerpt`,
+`shape_excerpt`, `MAX_DIAGNOSTIC_EXCERPT_BYTES` and
+`MAX_DIAGNOSTIC_SHAPE_DIMS` live in `katakuri::error` (feature-free, so S1
+and the checkpoint loader can bound at the source) and are re-exported by
+`katakuri::optimizer`, so the optimizer surface is unchanged.
+`name_list_excerpt` and `MAX_DIAGNOSTIC_NAME_LIST` live ONLY in
+`katakuri::optimizer` (they are convention-specific) and are not in
+`katakuri::error`.
 
-**Excerpt fields are diagnostic text, not identifiers.** Escaping applies to
-every input, short or long: `a'b` renders as `a\'b`. A public error field that
-holds an excerpt is lossy — never byte-equal to the original unless the
-original is plain printable ASCII without `'`, `"`, or `\`. Compare against
-the raw value you already hold; show the excerpt to a human.
+**Excerpt fields are diagnostic text, not identifiers.** A public error
+field that holds an excerpt is lossy. Precisely:
 
-Scope of the guarantee: **every field of every `OptimizerStateError`
-constructor is bounded, with no provenance assumption — including the
-`Checkpoint` passthrough**, whose S1/S5 producers bound at the source
-(issue #23), and including *how many* problems an aggregate diagnostic
-renders: a fixed number, then a counted remainder. Three further lessons are
-folded in:
+- Escaping applies to every input: `'`, `"` and `\` are backslash-escaped
+  and control characters become `\n`, `\u{1f}`, … — in short inputs too.
+  Other non-ASCII passes through unchanged (`bounded_excerpt("é") == "é"`),
+  so "unchanged unless ASCII" would overstate it; the rule is simply that
+  identity is **not guaranteed**.
+- Truncated inputs are cut at 64 bytes and stamped with the ORIGINAL
+  length: `xxxx… (100000 bytes)`.
+- **An excerpt cannot identify which oversized value it came from.** Two
+  different 100 KB declared hashes that share their first 64 bytes render
+  to the *same* 82-byte `expected` field. Compare against the raw value you
+  already hold; use the excerpt to show a human.
 
-- *Serializing a JSON value is quoting it.* `got {entry}` on a 100 KB string
-  is a 100 KB diagnostic; report the value's kind, never its contents.
-- *A caller-supplied path is untrusted text.* It is rendered tail-biased
-  (the file name is the identifying part) with the true length stamped.
-- *The declared side of a hash comparison is attacker-chosen.* Compare the
-  full strings — a truncated compare would let two oversized declarations
-  collide — and bound only the rendering. Two lessons are
-folded in here:
+The affected public fields are, by variant: every `String` field of
+`OptimizerStateError` (`param`, `name`, `tensor`, `detail`, `expected`,
+`actual`, `found`, `key`); and on `KatakuriError`, the producers bounded by
+#23 — `InvalidDtype.{tensor,dtype}`, `InvalidTensorInfo.tensor`,
+`InvalidMetadata.reason`, `OverlappingTensors.{first,second}`,
+`TensorNotFound.name`, `HeaderParse.detail`, `UnknownIaMetadata.key`,
+`ProvenanceMalformed.key`, `NonfiniteTensorValue.tensor`,
+`{Schema,Model}HashMismatch.expected` (never `.actual`, which is this
+crate's own digest), `CheckpointIo.{path,detail}`,
+`CheckpointNotRegularFile.path`, and the names/shapes inside
+`WeightLayoutMismatch.detail`.
+
+**Paths** (`CheckpointIo.path`, `CheckpointNotRegularFile.path`) are rendered
+tail-biased — the file name is the identifying part, the prefix usually a
+volatile directory — with a leading `…` when the head was dropped and the
+path's ORIGINAL byte length stamped. A short path that literally begins with
+`…` is indistinguishable from a truncated one: the marker is for humans, not
+a parseable signal.
+
+Scope of the guarantee — stated once: **every diagnostic emitted by the
+loaders `load_optimizer_state` and `load_validated` (and by the S1/S5
+producers they call) is bounded, with no provenance assumption.** That
+includes the `Checkpoint` passthrough, whose S1/S5 producers bound at the
+source (#23); it includes *how many* problems an aggregate diagnostic
+renders (`WeightLayoutMismatch` from `load_validated` is budgeted in
+rendered bytes for the COMPLETE `Display`, prefix and remainder clause
+included, then a counted remainder); and it includes `OptimizerStateError`'s
+own `Display` for every variant. It does NOT extend to `BertSpec::
+validate_weights` (S3), whose `WeightLayoutMismatch` remains
+diagnostics-first — every divergence, one per line, names verbatim.
+
+Five lessons are folded in:
 
 - *Names and shapes are untrusted even when they look structural.* S1 bounds
-  neither a tensor name's length nor a shape's rank.
+  neither a tensor name's length nor a shape's rank (`[1, 1, …]` with
+  100,000 dims is a legal shape with a 4-byte span).
 - *A spec is not necessarily parse-validated.* `MlpSpec`'s fields are public,
   so hand-built specs are legal input to this API; a 10,000-layer spec is
   constructible and derives 20,002 parameter names. "Bounded by the spec
   grammar" is true only of parse-validated specs, so the missing-name list is
   capped and remainder-stamped instead (PR #22 round 2: that message was
   377,901 bytes before the cap).
-
-S5 failures pass through as `Checkpoint(KatakuriError)` and keep S5's own
-diagnostics, which are outside this convention's guarantee.
+- *Serializing a JSON value is quoting it.* `got {entry}` on a 100 KB string
+  is a 100 KB diagnostic; report the value's kind and size, never its
+  contents.
+- *An entry-counted cap is not a byte cap.* `escape_debug` grows one `char`
+  to as much as 10 bytes, so 16 "bounded" control-character names were
+  6,406 bytes; aggregate budgets count rendered bytes (PR #25 round 2).
+- *The declared side of a hash comparison is attacker-chosen.* Compare the
+  full strings — a truncated compare would let two oversized declarations
+  collide — and bound only the rendering.
 
 ## 9. Reference API
 

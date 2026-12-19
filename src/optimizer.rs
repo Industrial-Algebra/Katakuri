@@ -124,22 +124,37 @@ pub const OPTIMIZER_STATE_VERSION: u32 = 1;
 /// many entries and stamped with the true remainder.
 pub const MAX_DIAGNOSTIC_NAME_LIST: usize = 4;
 
+/// The rendered-byte budget for a [`name_list_excerpt`] — the COMPLETE
+/// output, remainder clause included (PR #25 round 2, P2: an entry-counted
+/// cap let 4 control-character names expand to 1,542 bytes).
+pub const MAX_NAME_LIST_DIAGNOSTIC_BYTES: usize = 1024;
+
 /// Render a list of names for a diagnostic: at most
-/// [`MAX_DIAGNOSTIC_NAME_LIST`] entries, each bounded by [`bounded_excerpt`],
-/// then `... and N more` with the true remainder.
+/// [`MAX_DIAGNOSTIC_NAME_LIST`] entries AND at most
+/// [`MAX_NAME_LIST_DIAGNOSTIC_BYTES`] rendered bytes — whichever binds first
+/// — each entry a [`bounded_excerpt`], then `... and N more` with the true
+/// remainder.
 ///
 /// Provenance-free by construction: it holds no matter how the list was
 /// produced, which is the point — a spec is a public struct, not a
 /// parse-validated document.
 #[must_use]
 pub fn name_list_excerpt(names: &[&str]) -> String {
-    let shown = names.len().min(MAX_DIAGNOSTIC_NAME_LIST);
-    let mut out = String::with_capacity(shown * (MAX_DIAGNOSTIC_EXCERPT_BYTES + 2) + 32);
-    for (index, name) in names[..shown].iter().enumerate() {
-        if index > 0 {
+    let mut out = String::with_capacity(MAX_NAME_LIST_DIAGNOSTIC_BYTES + 64);
+    // Reserve for the widest remainder clause so the COMPLETE output fits.
+    let budget = MAX_NAME_LIST_DIAGNOSTIC_BYTES - 48;
+    let mut shown = 0usize;
+    for name in names.iter().take(MAX_DIAGNOSTIC_NAME_LIST) {
+        let excerpt = bounded_excerpt(name);
+        let cost = excerpt.len() + usize::from(shown > 0) * 2;
+        if shown > 0 && out.len() + cost > budget {
+            break;
+        }
+        if shown > 0 {
             out.push_str(", ");
         }
-        out.push_str(&bounded_excerpt(name));
+        out.push_str(&excerpt);
+        shown += 1;
     }
     if names.len() > shown {
         let tail = format!("... and {} more", names.len() - shown);
@@ -354,9 +369,11 @@ impl OptimizerState {
             let declared = match MlpSpec::from_json(declared) {
                 Ok(parsed) => parsed,
                 Err(KatakuriError::MlpSpecParse { detail }) => {
-                    return Err(OptimizerStateError::MalformedSpecMetadata {
-                        detail: bounded_excerpt(&detail),
-                    });
+                    // `detail` is ALREADY a bounded rendering whose stamp is
+                    // the ORIGINAL input's length (issue #23). Bounding it
+                    // again would truncate that stamp and replace it with an
+                    // intermediate length (PR #25 round 2, P3). Pass through.
+                    return Err(OptimizerStateError::MalformedSpecMetadata { detail });
                 }
                 Err(other) => {
                     // Defensive: `MlpSpec::from_json` only returns

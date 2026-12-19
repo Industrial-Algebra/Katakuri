@@ -74,19 +74,15 @@ pub fn shape_excerpt(shape: &[usize]) -> String {
 /// # This is a lossy rendering, not the identifier
 ///
 /// Escaping applies to EVERY input, short or long (PR #25 round 1, P2):
-/// `a'b` (3 bytes) renders as `a\'b` (4). A public error field holding an
-/// excerpt is therefore diagnostic text — never a lookup key, never
-/// byte-equal to the original unless the original is plain printable ASCII
-/// without `'`, `"`, or `\`. Compare against the raw value you already hold;
-/// use the excerpt to show a human.
-///
-/// Bounded output: escaping can expand one control character to as much as
-/// `\u{10ffff}`, so the result is at most
-/// `MAX_DIAGNOSTIC_EXCERPT_BYTES × 10 + ~32` bytes.
-///
-/// This is the crate-wide helper; the `optimizer` module re-exports it so
-/// the optimizer convention's documented surface
-/// (`katakuri::optimizer::bounded_excerpt`) is unchanged.
+/// `'`, `"` and `\` are backslash-escaped, control characters become
+/// `\n`, `\u{1f}`, … — `a'b` (3 bytes) renders as `a\'b` (4). Other
+/// non-ASCII passes through unchanged (`bounded_excerpt("é") == "é"`), so
+/// do not reason about *when* it is unchanged: identity is simply **not
+/// guaranteed**. A public error field holding an excerpt is diagnostic text —
+/// never a lookup key. And an excerpt cannot identify which oversized value
+/// it came from: two different 100 KB inputs sharing their first 64 bytes
+/// render identically. Compare against the raw value you already hold; show
+/// the excerpt to a human.
 #[must_use]
 pub fn bounded_excerpt(text: &str) -> String {
     let (kept, truncated) = if text.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES {
@@ -218,7 +214,7 @@ pub enum KatakuriError {
     /// Named-tensor lookup missed.
     #[error("tensor '{name}' not found in the manifest")]
     TensorNotFound {
-        /// The requested name.
+        /// The requested name. Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         name: String,
     },
 
@@ -279,13 +275,22 @@ pub enum KatakuriError {
 
     /// A parsed weight set diverges from the spec's layout manifest.
     ///
-    /// `detail` lists the divergences found (missing, unexpected,
-    /// wrong-shape, wrong-dtype) as a single line, up to a fixed number
-    /// (`katakuri::checkpoint::MAX_LAYOUT_PROBLEMS`, 16); further divergences are
-    /// counted in a trailing `... and N more` clause rather than rendered —
-    /// an unbounded number of bounded items is still unbounded (PR #25
-    /// round 1). Names and shapes inside are bounded excerpts. Fix the
-    /// reported problems and re-run to see the next batch.
+    /// Two producers share this variant, with DIFFERENT guarantees:
+    ///
+    /// - **`checkpoint::load_validated`** (issue #23): `detail` is ONE line,
+    ///   budgeted in rendered bytes to
+    ///   `katakuri::checkpoint::MAX_LAYOUT_DIAGNOSTIC_BYTES` (1,024) for the
+    ///   complete `Display`, every name and shape a bounded excerpt, and a
+    ///   trailing `... and N more` clause counting what was omitted. An
+    ///   unbounded number of bounded items is still unbounded.
+    /// - **`model::BertSpec::validate_weights`** (S3): `detail` is
+    ///   diagnostics-first — one divergence per line, ALL of them, names
+    ///   quoted verbatim. It is NOT bounded, and is not made so by #23 (it
+    ///   is outside the checkpoint/optimizer loaders' reach; bounding it is
+    ///   a separate change with its own review).
+    ///
+    /// Consumers that must bound log lines should bound at the sink when the
+    /// error comes from `validate_weights`.
     #[error("weight layout mismatch: {detail}")]
     WeightLayoutMismatch {
         /// Divergences, one line, budgeted; see the variant docs.
@@ -381,6 +386,11 @@ pub enum KatakuriError {
     #[error("schema hash mismatch: declared {expected}, computed {actual}")]
     SchemaHashMismatch {
         /// The digest declared in checkpoint metadata (or `"<absent>"`).
+        ///
+        /// When the declaration exceeds the excerpt cap this is a
+        /// diagnostic excerpt ([`bounded_excerpt`]) — it cannot identify
+        /// *which* oversized value was declared. A legitimate 64-hex digest
+        /// and `"<absent>"` are verbatim.
         expected: String,
         /// The digest computed over the parsed spec's canonical JSON.
         actual: String,
@@ -392,6 +402,11 @@ pub enum KatakuriError {
     #[error("model hash mismatch: declared {expected}, computed {actual}")]
     ModelHashMismatch {
         /// The digest declared in checkpoint metadata (or `"<absent>"`).
+        ///
+        /// When the declaration exceeds the excerpt cap this is a
+        /// diagnostic excerpt ([`bounded_excerpt`]) — it cannot identify
+        /// *which* oversized value was declared. A legitimate 64-hex digest
+        /// and `"<absent>"` are verbatim.
         expected: String,
         /// The digest computed over the data section bytes.
         actual: String,
@@ -422,7 +437,7 @@ pub enum KatakuriError {
     /// forward compatibility is a `schema_version` bump.
     #[error("unknown ia.* metadata key '{key}'")]
     UnknownIaMetadata {
-        /// The unrecognized key.
+        /// The unrecognized key. Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         key: String,
     },
 

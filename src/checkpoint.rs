@@ -305,7 +305,11 @@ pub(crate) fn read_checkpoint(path: &Path, policy: &TrustPolicy) -> Result<Vec<u
         .map_err(|e| io_error(path, &e.to_string()))?;
     if policy.regular_file_only {
         // Re-check on the opened descriptor: the path could have been swapped
-        // between the metadata check and the open.
+        // between the metadata check and the open. This branch is reachable
+        // ONLY by winning that TOCTOU race, so it has no deterministic witness
+        // (PR #25 round 2, P2): it shares `path_excerpt` with the two policy
+        // sites that ARE mutation-killed; the bound is the provenance-free
+        // invariant, not an observable behavior here.
         if !meta.file_type().is_file() {
             return Err(KatakuriError::CheckpointNotRegularFile {
                 path: path_excerpt(path),
@@ -337,38 +341,48 @@ pub(crate) fn read_checkpoint(path: &Path, policy: &TrustPolicy) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// Render a caller-supplied path for a diagnostic (PR #25 round 1, P1): a
-/// path is untrusted text as far as a diagnostic is concerned, and
-/// `display().to_string()` of a 100 KB path is a 100 KB allocation.
+/// Render a caller-supplied path for a diagnostic (PR #25 rounds 1–2).
 ///
-/// Tail-biased: a path's identifying part is its END (the file name); the
-/// prefix is usually a volatile directory. When the path exceeds
-/// [`MAX_DIAGNOSTIC_EXCERPT_BYTES`], the head is dropped, an ellipsis marks
-/// the omission, and the TRUE length is stamped — the length is computed
-/// from the whole lossy display (a `char` count, never a full `String`),
-/// so an oversized path never allocates a full-size temporary. Filesystem
-/// operations keep the original `Path`; this is rendering only.
+/// A path is untrusted text as far as a diagnostic is concerned. Contract:
+///
+/// - **Tail-biased.** A path's identifying part is its END (the file name);
+///   the prefix is usually a volatile directory. When the path exceeds
+///   [`MAX_DIAGNOSTIC_EXCERPT_BYTES`], the head is dropped and marked `…`.
+/// - **Always escaped.** Control characters (a newline in a short path made
+///   a two-line diagnostic — round 2, P1) are `escape_debug`-escaped in every
+///   path, short or long.
+/// - **Bounded decoding.** Work happens on the OS encoding
+///   ([`std::os_str_bytes`]-style raw bytes via `as_encoded_bytes`); an
+///   invalid-UTF-8 path is never `to_string_lossy`-decoded whole (a 100 KB
+///   such path allocated 400 KB and misreported its length — round 2, P1).
+///   Only the kept tail is decoded, lossily, at the end.
+/// - **Original length.** The stamp reports the path's ORIGINAL byte length,
+///   not the decoded character count.
+///
+/// Filesystem operations keep the original `Path`; this is rendering only.
+///
+/// [`std::os_str_bytes`]: std::ffi::OsStr::as_encoded_bytes
 fn path_excerpt(path: &Path) -> String {
-    // Collect only the trailing chars that can fit; `true_len` counts all.
-    let cap = MAX_DIAGNOSTIC_EXCERPT_BYTES;
-    let mut tail: std::collections::VecDeque<char> = std::collections::VecDeque::new();
-    let mut tail_bytes = 0usize;
-    let mut true_len = 0usize;
-    for ch in path.to_string_lossy().chars() {
-        true_len += ch.len_utf8();
-        tail.push_back(ch);
-        tail_bytes += ch.len_utf8();
-        while tail_bytes > cap && tail.len() > 1 {
-            tail_bytes -= tail.pop_front().map_or(0, char::len_utf8);
-        }
+    const CAP: usize = MAX_DIAGNOSTIC_EXCERPT_BYTES;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let true_len = bytes.len();
+    if true_len <= CAP {
+        // Short path: keep every character, still escape (one-line contract).
+        let kept = String::from_utf8_lossy(bytes);
+        return kept.chars().flat_map(char::escape_debug).collect();
     }
-    let kept: String = tail.into_iter().collect();
-    if true_len <= cap {
-        return kept; // short path: unchanged (no stamp — nothing was lost)
+    // Long path: keep the LAST `CAP` bytes, backing up to a UTF-8 boundary
+    // so no char is split. Non-UTF-8 tails decode lossily — only here, on ≤CAP
+    // bytes — so the allocation is bounded by the cap, never by the path.
+    let mut start = true_len - CAP;
+    while start < true_len && std::str::from_utf8(&bytes[start..]).is_err() {
+        start += 1;
+        if true_len - start < CAP / 4 {
+            break;
+        } // hopeless tail: accept lossy
     }
-    // Reuse the excerpt's escaping/stamping on the tail, then mark the head
-    // omission. The stamp reports the TRUE path length.
-    let mut out = String::with_capacity(cap * 10 + 48);
+    let kept = String::from_utf8_lossy(&bytes[start..]);
+    let mut out = String::with_capacity(CAP * 10 + 48);
     out.push('…');
     out.extend(kept.chars().flat_map(char::escape_debug));
     out.push_str(&format!(" ({true_len} bytes)"));
@@ -424,7 +438,11 @@ fn open_checkpoint(path: &Path, nofollow: bool) -> Result<File, KatakuriError> {
         Ok(file) => Ok(file),
         Err(e) => {
             // `O_NOFOLLOW` surfaces as `ELOOP`; re-state it as the policy
-            // failure it is. Any other error stays an I/O error.
+            // failure it is. Any other error stays an I/O error. Reachable
+            // only through the same TOCTOU race as the post-open re-check
+            // (regular before open, `O_NOFOLLOW` open then fails): no
+            // deterministic witness; bounded via the shared, mutation-killed
+            // `path_excerpt`.
             if nofollow {
                 if let Ok(meta) = std::fs::symlink_metadata(path) {
                     if !meta.file_type().is_file() {
@@ -469,13 +487,27 @@ pub(crate) fn check_metadata_convention(
     Ok(())
 }
 
-/// Most layout problems rendered into one [`KatakuriError::WeightLayoutMismatch`].
+/// The budget, in **rendered bytes**, for one
+/// [`KatakuriError::WeightLayoutMismatch`] diagnostic — the COMPLETE
+/// `Display` output, variant prefix included (PR #25 round 2, P1: a budget
+/// counted in *entries* let 16 control-character names expand to 6,406
+/// bytes, because `escape_debug` grows one `char` to as much as 10).
 ///
-/// Each problem is individually bounded, but an unbounded NUMBER of them is
-/// an unbounded error (PR #25 round 1, P1: 100 short names made 2,523
-/// bytes). The detail is budgeted WHILE collecting — never truncated after
-/// the fact — and ends with a count of the problems it omits.
+/// This is a public constant so a consumer can size a log line against it.
+pub const MAX_LAYOUT_DIAGNOSTIC_BYTES: usize = 1024;
+
+/// Most layout problems rendered into one
+/// [`KatakuriError::WeightLayoutMismatch`]: a secondary cap, so a stream of
+/// tiny problems is still described as a count rather than a list.
 pub const MAX_LAYOUT_PROBLEMS: usize = 16;
+
+/// The `#[error(...)]` prefix of `WeightLayoutMismatch`, which the budget
+/// must make room for (`"weight layout mismatch: "`).
+const LAYOUT_DISPLAY_PREFIX_BYTES: usize = 24;
+
+/// Room reserved for the remainder clause — `"; ... and N more (omitted
+/// from this diagnostic)"` — with `N` up to 20 digits, plus the `; ` join.
+const LAYOUT_REMAINDER_RESERVE_BYTES: usize = 60;
 
 /// Check the tensor set against [`MlpSpec::expected_tensors`], collecting
 /// divergences diagnostics-first (the S3 style) up to
@@ -487,8 +519,16 @@ fn validate_layout(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), Katak
     let mut omitted = 0usize;
 
     // Budget is applied at insertion, so no allocation ever exceeds the cap.
-    let push = |problems: &mut Vec<String>, omitted: &mut usize, rendered: String| {
-        if problems.len() < MAX_LAYOUT_PROBLEMS {
+    // Budget is applied at insertion in RENDERED bytes, counting the `; `
+    // join, the Display prefix and the reserved remainder clause — so the
+    // complete `Display` never exceeds `MAX_LAYOUT_DIAGNOSTIC_BYTES`.
+    let budget =
+        MAX_LAYOUT_DIAGNOSTIC_BYTES - LAYOUT_DISPLAY_PREFIX_BYTES - LAYOUT_REMAINDER_RESERVE_BYTES;
+    let mut used = 0usize;
+    let mut push = |problems: &mut Vec<String>, omitted: &mut usize, rendered: String| {
+        let cost = rendered.len() + if problems.is_empty() { 0 } else { 2 };
+        if problems.len() < MAX_LAYOUT_PROBLEMS && used + cost <= budget {
+            used += cost;
             problems.push(rendered);
         } else {
             *omitted += 1;
@@ -555,6 +595,12 @@ fn validate_layout(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), Katak
             let tail = format!("; ... and {omitted} more (omitted from this diagnostic)");
             detail.push_str(&tail);
         }
+        debug_assert!(
+            detail.len() + LAYOUT_DISPLAY_PREFIX_BYTES <= MAX_LAYOUT_DIAGNOSTIC_BYTES,
+            "layout diagnostic is {} + {} bytes",
+            detail.len(),
+            LAYOUT_DISPLAY_PREFIX_BYTES
+        );
         Err(KatakuriError::WeightLayoutMismatch { detail })
     }
 }
@@ -699,5 +745,43 @@ mod path_excerpt_tests {
             out.len()
         );
         assert!(out.contains("(100000 bytes)"), "{out:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod path_excerpt_tests_r2 {
+    use super::*;
+
+    /// PR #25 round 2, P1: a short path containing a newline produced a
+    /// two-line diagnostic — the "short path unchanged" fast path skipped
+    /// escaping. Short paths keep all their characters but are ESCAPED.
+    #[test]
+    fn path_excerpt_escapes_control_characters_in_short_paths() {
+        let p = Path::new("/tmp/a\nb/link.safetensors");
+        let out = path_excerpt(p);
+        assert!(!out.contains('\n'), "one line: {out:?}");
+        assert!(out.contains("\\n"), "newline is escaped: {out:?}");
+        assert!(out.ends_with("link.safetensors"), "file name kept: {out:?}");
+    }
+
+    /// PR #25 round 2, P1: a 100,000-byte invalid-UTF-8 path made
+    /// `to_string_lossy` allocate 400,000 bytes (U+FFFD per bad byte) and
+    /// reported 300,000 as its length. Decoding is bounded and the stamp
+    /// reports the ORIGINAL byte length.
+    #[test]
+    fn path_excerpt_bounds_decoding_of_invalid_utf8_and_stamps_original_length() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = vec![0xffu8; 100_000];
+        let p = Path::new(std::ffi::OsStr::from_bytes(&raw));
+        let out = path_excerpt(p);
+        assert!(
+            out.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES * 10 + 48,
+            "{} bytes",
+            out.len()
+        );
+        assert!(
+            out.contains("(100000 bytes)"),
+            "ORIGINAL length stamped: {out:?}"
+        );
     }
 }

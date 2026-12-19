@@ -996,3 +996,45 @@ fn r1_actual_shape_of_huge_rank_is_rank_stamped_through_load_validated() {
         detail.chars().take(160).collect::<String>()
     );
 }
+
+// ── Round 2 review (PR #25): rendered-byte budget, path escaping ═───
+
+#[test]
+fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
+    // 16 problems of a 62-byte control-char name: each excerpt is "bounded"
+    // at 64 input bytes but escape_debug expands \u{1f} ~6x — 16 of them
+    // were 6,406 bytes. The budget must count RENDERED bytes.
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let header_len = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&base[8..8 + header_len]).expect("header");
+    let data_len = base.len() - 8 - header_len;
+    let mut extra = Vec::new();
+    for i in 0..100 {
+        let name = format!("{}{i:02}", "\u{1f}".repeat(62));
+        header[name] = json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len + 4 * i, data_len + 4 * i + 4] });
+        extra.extend_from_slice(&0.0_f32.to_le_bytes());
+    }
+    let hb = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (hb.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&hb);
+    out.extend_from_slice(&base[8 + header_len..]);
+    out.extend_from_slice(&extra);
+    let error = match load(&out, "r2-layout-bytes", &strict_policy()) {
+        Ok(l) => panic!("expected rejection, got {l:?}"),
+        Err(e @ KatakuriError::WeightLayoutMismatch { .. }) => e,
+        Err(other) => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    };
+    let full = error.to_string(); // the complete Display, prefix included
+    assert!(
+        full.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "full Display is {} bytes",
+        full.len()
+    );
+    assert!(full.lines().count() == 1, "one line");
+    assert!(
+        full.contains("omitted"),
+        "remainder is counted: {}",
+        full.chars().take(120).collect::<String>()
+    );
+}
