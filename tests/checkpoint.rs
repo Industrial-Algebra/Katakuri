@@ -809,3 +809,57 @@ fn manifest_is_derivable_from_the_model_layer_alone() {
         "head.bias"
     );
 }
+
+// ── Issue #23: S5-side diagnostics are bounded at the source ───────
+//
+// The optimizer passthrough (`OptimizerStateError::Checkpoint`) carries S5
+// and S1 errors verbatim, so the bound has to live at the producer. This
+// control drives `load_validated` directly with a ~100 KB unknown tensor
+// name — the one `validate_layout` path that quotes untrusted text — and
+// asserts the same contract the optimizer convention already enforces.
+
+/// No checkpoint diagnostic may exceed this many bytes, whatever the input.
+const MAX_CHECKPOINT_DIAGNOSTIC_BYTES: usize = 1024;
+
+#[test]
+fn issue23_layout_mismatch_quotes_only_a_bounded_name() {
+    let spec_ = spec(2, &[3], "relu");
+    let huge_name = "u".repeat(100_000);
+    // A complete, valid checkpoint plus one unknown tensor whose NAME is
+    // the adversarial input (its payload is irrelevant: the name alone is
+    // what the diagnostic quotes).
+    let bytes = CheckpointBuilder::new(spec_.clone()).build();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).expect("header");
+    // Append the unknown tensor AFTER the existing data section (a fresh,
+    // non-overlapping 4-byte span) so S1's parse accepts the file and the
+    // rejection comes from `validate_layout`, not from the overlap check.
+    let data_len = bytes.len() - 8 - header_len;
+    header[&huge_name] =
+        json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len, data_len + 4] });
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&bytes[8 + header_len..]);
+    out.extend_from_slice(&0.0_f32.to_le_bytes());
+
+    let error = match load(&out, "i23-layout-name", &strict_policy()) {
+        Ok(loaded) => panic!("expected rejection, got {loaded:?}"),
+        Err(error) => error,
+    };
+    let detail = match &error {
+        KatakuriError::WeightLayoutMismatch { detail } => detail.clone(),
+        other => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    };
+    assert!(
+        detail.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "detail is {} bytes (cap {MAX_CHECKPOINT_DIAGNOSTIC_BYTES}); first 120 chars: {:?}",
+        detail.len(),
+        detail.chars().take(120).collect::<String>()
+    );
+    assert!(
+        detail.contains("unexpected tensor ") && detail.contains("100000"),
+        "the unexpected name is an excerpt stamped with its true length: {}",
+        detail.chars().take(160).collect::<String>()
+    );
+}

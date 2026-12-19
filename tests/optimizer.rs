@@ -1406,3 +1406,226 @@ fn name_list_excerpt_bounds_each_name() {
     assert!(rendered.contains("(100000 bytes)"), "{rendered}");
     assert!(rendered.len() < 512, "{} bytes", rendered.len());
 }
+
+// ── Issue #23: the Checkpoint passthrough is bounded too ───────────
+//
+// PR #22 bounded every convention-own variant; the S5 passthrough
+// (`OptimizerStateError::Checkpoint`) was reported there and deferred to
+// this slice. These controls drive `load_optimizer_state` end-to-end with a
+// ~100 KB adversarial input at each untrusted-text producer on the S5 side
+// and assert the same invariant the convention-own variants already carry:
+// the rendered diagnostic is small, one line, and stamps the true length.
+// They FAILED on the pre-#23 tree (the passthrough quoted its input
+// verbatim) and pass once the checkpoint-side constructors bound their text.
+
+/// Rewrite (or add) one entry of a built artifact's safetensors header,
+/// leaving the data section in place — for adversarial headers S1 rejects
+/// before any convention code runs (dtype strings, unknown fields, non-string
+/// metadata values).
+fn with_header_entry(bytes: &[u8], name: &str, entry: Value) -> Vec<u8> {
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).expect("header");
+    header[name] = entry;
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&bytes[8 + header_len..]);
+    out
+}
+
+/// Set one `__metadata__` entry of a built artifact to an arbitrary JSON
+/// value (for non-string metadata, which S1 rejects).
+fn with_metadata_value(bytes: &[u8], key: &str, value: Value) -> Vec<u8> {
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).expect("header");
+    header["__metadata__"][key] = value;
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&bytes[8 + header_len..]);
+    out
+}
+
+/// Assert the full #23 diagnostic contract on a passthrough error whose
+/// untrusted input was `true_len` bytes: bounded, one line, and stamped with
+/// the TRUE input length (which may include a prefix such as `ia.`).
+fn assert_checkpoint_diagnostic_bounded(error: &OptimizerStateError, true_len: usize) {
+    assert!(
+        matches!(error, OptimizerStateError::Checkpoint(_)),
+        "the finding is about the passthrough; got {error:?}"
+    );
+    assert_bounded(error);
+    let message = error.to_string();
+    assert!(
+        !message.contains(['\n', '\r']),
+        "a diagnostic is one line — control characters are escaped: {}",
+        message.chars().take(160).collect::<String>()
+    );
+    assert!(
+        message.contains(&format!("({true_len} bytes)")),
+        "the true input length ({true_len}) is stamped: {}",
+        message.chars().take(160).collect::<String>()
+    );
+}
+
+#[test]
+fn issue23_unknown_ia_metadata_key_is_bounded_through_the_passthrough() {
+    // The issue's headline vector: `UnknownIaMetadata { key }` built with
+    // `key.clone()` from a ~100 KB `ia.*` metadata key.
+    let spec = spec(2, &[3], "relu");
+    let huge_key = format!("ia.{}", "k".repeat(100_000));
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(&huge_key, "v")
+            .build(),
+        "i23-unknown-key",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::UnknownIaMetadata { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_key.len());
+}
+
+#[test]
+fn issue23_invalid_dtype_tensor_name_is_bounded_through_the_passthrough() {
+    // S1 `InvalidDtype { tensor, dtype }` quoted the tensor name verbatim.
+    // `InvalidDtype` fires only inside S1's parse, for an UNRECOGNIZED dtype
+    // string — a recognized non-F32 dtype on an unknown name is routed to the
+    // convention's own (already bounded) `UnexpectedTensor`. So both the
+    // name and the dtype are written straight into the header.
+    let spec = spec(2, &[3], "relu");
+    let huge_name = "t".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            &huge_name,
+            json!({ "dtype": "NOT_A_DTYPE", "shape": [1], "data_offsets": [0, 0] }),
+        ),
+        "i23-invalid-dtype-name",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidDtype { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_name.len());
+}
+
+#[test]
+fn issue23_invalid_dtype_value_is_bounded_through_the_passthrough() {
+    // The `dtype` field is untrusted text of its own (a hand-written header
+    // can put any string there); it is escaped and bounded independently of
+    // the tensor name.
+    let spec = spec(2, &[3], "relu");
+    let huge_dtype = "D".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            "head.bias.adamw.m",
+            json!({ "dtype": huge_dtype, "shape": [1], "data_offsets": [0, 4] }),
+        ),
+        "i23-invalid-dtype-value",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidDtype { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_dtype.len());
+}
+
+#[test]
+fn issue23_tensor_info_reason_is_bounded_through_the_passthrough() {
+    // S1 `InvalidTensorInfo { tensor, reason }`: the `reason` quotes an
+    // untrusted field key (`unknown field '{key}'`).
+    let spec = spec(2, &[3], "relu");
+    let huge_field = "f".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            "head.bias.adamw.m",
+            json!({ "dtype": "F32", "shape": [1], "data_offsets": [0, 4], &huge_field: 0 }),
+        ),
+        "i23-tensor-info",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidTensorInfo { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_field.len());
+}
+
+#[test]
+fn issue23_metadata_reason_is_bounded_through_the_passthrough() {
+    // S1 `InvalidMetadata { reason }`: `__metadata__[{k}] must be a string`
+    // quotes the metadata key.
+    let spec = spec(2, &[3], "relu");
+    let huge_key = "m".repeat(100_000);
+    let error = expect_error(
+        &with_metadata_value(
+            &StateBuilder::new(spec.clone()).build(),
+            &huge_key,
+            json!(7),
+        ),
+        "i23-metadata-reason",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidMetadata { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_key.len());
+}
+
+#[test]
+fn issue23_overlapping_tensor_names_are_bounded_through_the_passthrough() {
+    // S1 `OverlappingTensors { first, second }` quotes BOTH names verbatim.
+    // A second tensor claiming a span that overlaps an existing one makes S1
+    // reject during parse — before any convention code — with the unknown
+    // (huge) name in `second`.
+    let spec = spec(2, &[3], "relu");
+    let huge_name = "o".repeat(100_000);
+    // `head.bias.adamw.m` occupies [0, 4); claim [2, 6) under the huge name.
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            &huge_name,
+            json!({ "dtype": "F32", "shape": [1], "data_offsets": [2, 6] }),
+        ),
+        "i23-overlap",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::OverlappingTensors { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_name.len());
+}
+
+#[test]
+fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
+    // S1 `HeaderParse { detail }` carries serde_json's error text, which
+    // embeds a snippet of the offending input — a 100 KB garbage header
+    // yields a (bounded by serde) but still input-derived detail. Bounded
+    // at the producer like every other untrusted excerpt.
+    let spec = spec(2, &[3], "relu");
+    let garbage = "g".repeat(100_000);
+    let header_bytes = format!("{{\"{garbage}\"}}").into_bytes();
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    let error = expect_error(&out, "i23-header-parse", &permissive_policy(), &spec);
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::HeaderParse { .. })
+    ));
+    assert_bounded(&error);
+}
