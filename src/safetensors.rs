@@ -36,6 +36,21 @@
 
 use crate::error::{KatakuriError, bounded_excerpt};
 use serde_json::Value;
+
+/// The JSON kind of a value, for a diagnostic — WITHOUT serializing the
+/// value (PR #25 round 1, P1: `got {entry}` printed a 100 KB string).
+/// Containers report their element count, never their contents.
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(true) => "true",
+        Value::Bool(false) => "false",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
 use std::collections::BTreeMap;
 
 /// Maximum accepted header length in bytes (DoS guard; matches the
@@ -253,7 +268,7 @@ impl<'a> SafeTensors<'a> {
                 let obj = entry
                     .as_object()
                     .ok_or_else(|| KatakuriError::InvalidMetadata {
-                        reason: format!("__metadata__ must be an object, got {entry}"),
+                        reason: format!("__metadata__ must be an object, got {}", json_kind(entry)),
                     })?;
                 for (k, v) in obj {
                     let s = v.as_str().ok_or_else(|| KatakuriError::InvalidMetadata {
@@ -363,7 +378,7 @@ fn parse_tensor_entry(
         .as_object()
         .ok_or_else(|| KatakuriError::InvalidTensorInfo {
             tensor: bounded_excerpt(name),
-            reason: format!("entry must be an object, got {entry}"),
+            reason: format!("entry must be an object, got {}", json_kind(entry)),
         })?;
     for key in obj.keys() {
         if key != "dtype" && key != "shape" && key != "data_offsets" {

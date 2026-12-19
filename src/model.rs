@@ -18,7 +18,7 @@
 //! `model_type` gating, parse-time bounds, `expected_tensors()` as the
 //! compatibility oracle) — `BertSpec` is deliberately not generalized.
 
-use crate::error::KatakuriError;
+use crate::error::{KatakuriError, bounded_excerpt};
 use crate::safetensors::Dtype;
 use serde_json::{Map, Value};
 
@@ -565,8 +565,12 @@ impl MlpSpec {
     /// out-of-subset field, or a value outside the bounds above; `detail`
     /// names the field and the problem.
     pub fn from_json(json: &str) -> Result<Self, KatakuriError> {
-        let value: Value = serde_json::from_str(json)
-            .map_err(|e| invalid_mlp(format!("spec is not valid JSON: {e}")))?;
+        let value: Value = serde_json::from_str(json).map_err(|e| {
+            invalid_mlp(format!(
+                "spec is not valid JSON: {}",
+                bounded_excerpt(&e.to_string())
+            ))
+        })?;
         let obj = value
             .as_object()
             .ok_or_else(|| invalid_mlp("spec root must be a JSON object".to_string()))?;
@@ -575,7 +579,8 @@ impl MlpSpec {
             Some("ia-mlp") => {}
             Some(other) => {
                 return Err(invalid_mlp(format!(
-                    "model_type '{other}' is not supported (only \"bert\" or \"ia-mlp\")"
+                    "model_type '{}' is not supported (only \"bert\" or \"ia-mlp\")",
+                    bounded_excerpt(other)
                 )));
             }
             None => {
@@ -642,8 +647,9 @@ impl MlpSpec {
             Some("gelu_tanh") => Activation::GeluTanh,
             Some(other) => {
                 return Err(invalid_mlp(format!(
-                    "hidden_activation '{other}' is outside the supported set \
-                     (relu, tanh, gelu_erf, gelu_tanh)"
+                    "hidden_activation '{}' is outside the supported set \
+                     (relu, tanh, gelu_erf, gelu_tanh)",
+                    bounded_excerpt(other)
                 )));
             }
             None => {

@@ -47,7 +47,9 @@
 //! [`MlpSpec::expected_tensors`]: crate::model::MlpSpec::expected_tensors
 
 use crate::digest::artifact_sha256;
-use crate::error::{KatakuriError, NonfiniteKind, bounded_excerpt, shape_excerpt};
+use crate::error::{
+    KatakuriError, MAX_DIAGNOSTIC_EXCERPT_BYTES, NonfiniteKind, bounded_excerpt, shape_excerpt,
+};
 use crate::manifest::{
     DeterminismPolicy, ManifestDtype, ManifestEntry, ManifestLayout, TensorManifest,
 };
@@ -162,6 +164,50 @@ impl ValidatedCheckpoint {
     }
 }
 
+/// Compare the declared `ia.schema-hash` against the spec's canonical digest.
+///
+/// The comparison uses the FULL declared string — a truncated comparison would
+/// let two different oversized declarations compare equal — and only the
+/// rendered `expected` is a [`bounded_excerpt`] (PR #25 round 1, P1: a
+/// 100 KB declared hash printed verbatim). A legitimate 64-hex digest and the
+/// `<absent>` marker pass through unchanged. `actual` is this crate's own
+/// 64-hex output and is never bounded.
+pub(crate) fn verify_schema_hash(
+    metadata: &BTreeMap<String, String>,
+    spec: &MlpSpec,
+) -> Result<(), KatakuriError> {
+    let actual = artifact_sha256(spec.canonical_json().as_bytes());
+    let expected = metadata
+        .get(META_SCHEMA_HASH)
+        .map_or("<absent>", String::as_str);
+    if expected != actual {
+        return Err(KatakuriError::SchemaHashMismatch {
+            expected: bounded_excerpt(expected),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Compare the declared `ia.model-hash` against the data section's digest.
+/// Same contract as [`verify_schema_hash`]: full comparison, bounded render.
+pub(crate) fn verify_model_hash(
+    metadata: &BTreeMap<String, String>,
+    data: &[u8],
+) -> Result<(), KatakuriError> {
+    let actual = artifact_sha256(data);
+    let expected = metadata
+        .get(META_MODEL_HASH)
+        .map_or("<absent>", String::as_str);
+    if expected != actual {
+        return Err(KatakuriError::ModelHashMismatch {
+            expected: bounded_excerpt(expected),
+            actual,
+        });
+    }
+    Ok(())
+}
+
 /// Load a safetensors checkpoint and validate it against `policy`.
 ///
 /// The ordered pipeline is documented at the module level; failure is total
@@ -205,28 +251,10 @@ pub fn load_validated(
     validate_layout(&spec, &parsed)?;
 
     if policy.verify_schema_hash {
-        let actual = artifact_sha256(spec.canonical_json().as_bytes());
-        let expected = metadata
-            .get(META_SCHEMA_HASH)
-            .map_or("<absent>", String::as_str);
-        if expected != actual {
-            return Err(KatakuriError::SchemaHashMismatch {
-                expected: expected.to_string(),
-                actual,
-            });
-        }
+        verify_schema_hash(&metadata, &spec)?;
     }
     if policy.verify_model_hash {
-        let actual = artifact_sha256(data_section(&bytes)?);
-        let expected = metadata
-            .get(META_MODEL_HASH)
-            .map_or("<absent>", String::as_str);
-        if expected != actual {
-            return Err(KatakuriError::ModelHashMismatch {
-                expected: expected.to_string(),
-                actual,
-            });
-        }
+        verify_model_hash(&metadata, data_section(&bytes)?)?;
     }
 
     if policy.reject_nonfinite {
@@ -280,7 +308,7 @@ pub(crate) fn read_checkpoint(path: &Path, policy: &TrustPolicy) -> Result<Vec<u
         // between the metadata check and the open.
         if !meta.file_type().is_file() {
             return Err(KatakuriError::CheckpointNotRegularFile {
-                path: path.display().to_string(),
+                path: path_excerpt(path),
             });
         }
     }
@@ -309,10 +337,48 @@ pub(crate) fn read_checkpoint(path: &Path, policy: &TrustPolicy) -> Result<Vec<u
     Ok(bytes)
 }
 
+/// Render a caller-supplied path for a diagnostic (PR #25 round 1, P1): a
+/// path is untrusted text as far as a diagnostic is concerned, and
+/// `display().to_string()` of a 100 KB path is a 100 KB allocation.
+///
+/// Tail-biased: a path's identifying part is its END (the file name); the
+/// prefix is usually a volatile directory. When the path exceeds
+/// [`MAX_DIAGNOSTIC_EXCERPT_BYTES`], the head is dropped, an ellipsis marks
+/// the omission, and the TRUE length is stamped — the length is computed
+/// from the whole lossy display (a `char` count, never a full `String`),
+/// so an oversized path never allocates a full-size temporary. Filesystem
+/// operations keep the original `Path`; this is rendering only.
+fn path_excerpt(path: &Path) -> String {
+    // Collect only the trailing chars that can fit; `true_len` counts all.
+    let cap = MAX_DIAGNOSTIC_EXCERPT_BYTES;
+    let mut tail: std::collections::VecDeque<char> = std::collections::VecDeque::new();
+    let mut tail_bytes = 0usize;
+    let mut true_len = 0usize;
+    for ch in path.to_string_lossy().chars() {
+        true_len += ch.len_utf8();
+        tail.push_back(ch);
+        tail_bytes += ch.len_utf8();
+        while tail_bytes > cap && tail.len() > 1 {
+            tail_bytes -= tail.pop_front().map_or(0, char::len_utf8);
+        }
+    }
+    let kept: String = tail.into_iter().collect();
+    if true_len <= cap {
+        return kept; // short path: unchanged (no stamp — nothing was lost)
+    }
+    // Reuse the excerpt's escaping/stamping on the tail, then mark the head
+    // omission. The stamp reports the TRUE path length.
+    let mut out = String::with_capacity(cap * 10 + 48);
+    out.push('…');
+    out.extend(kept.chars().flat_map(char::escape_debug));
+    out.push_str(&format!(" ({true_len} bytes)"));
+    out
+}
+
 fn io_error(path: &Path, detail: &str) -> KatakuriError {
     KatakuriError::CheckpointIo {
-        path: path.display().to_string(),
-        detail: detail.to_string(),
+        path: path_excerpt(path),
+        detail: bounded_excerpt(detail),
     }
 }
 
@@ -323,7 +389,7 @@ fn ensure_regular_file(path: &Path) -> Result<(), KatakuriError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| io_error(path, &e.to_string()))?;
     if !meta.file_type().is_file() {
         return Err(KatakuriError::CheckpointNotRegularFile {
-            path: path.display().to_string(),
+            path: path_excerpt(path),
         });
     }
     Ok(())
@@ -363,7 +429,7 @@ fn open_checkpoint(path: &Path, nofollow: bool) -> Result<File, KatakuriError> {
                 if let Ok(meta) = std::fs::symlink_metadata(path) {
                     if !meta.file_type().is_file() {
                         return Err(KatakuriError::CheckpointNotRegularFile {
-                            path: path.display().to_string(),
+                            path: path_excerpt(path),
                         });
                     }
                 }
@@ -403,54 +469,93 @@ pub(crate) fn check_metadata_convention(
     Ok(())
 }
 
+/// Most layout problems rendered into one [`KatakuriError::WeightLayoutMismatch`].
+///
+/// Each problem is individually bounded, but an unbounded NUMBER of them is
+/// an unbounded error (PR #25 round 1, P1: 100 short names made 2,523
+/// bytes). The detail is budgeted WHILE collecting — never truncated after
+/// the fact — and ends with a count of the problems it omits.
+pub const MAX_LAYOUT_PROBLEMS: usize = 16;
+
 /// Check the tensor set against [`MlpSpec::expected_tensors`], collecting
-/// every divergence (the S3 diagnostics-first style).
+/// divergences diagnostics-first (the S3 style) up to
+/// [`MAX_LAYOUT_PROBLEMS`]; the remainder is counted, not rendered.
 fn validate_layout(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), KatakuriError> {
     let expected = spec.expected_tensors();
     let expected_names: BTreeSet<&str> = expected.iter().map(|(name, _)| name.as_str()).collect();
     let mut problems: Vec<String> = Vec::new();
+    let mut omitted = 0usize;
+
+    // Budget is applied at insertion, so no allocation ever exceeds the cap.
+    let push = |problems: &mut Vec<String>, omitted: &mut usize, rendered: String| {
+        if problems.len() < MAX_LAYOUT_PROBLEMS {
+            problems.push(rendered);
+        } else {
+            *omitted += 1;
+        }
+    };
 
     for (name, shape) in &expected {
         match parsed.tensor(name) {
             Ok(tensor) => {
                 let name = bounded_excerpt(name);
                 if tensor.dtype() != Dtype::F32 {
-                    problems.push(format!(
-                        "tensor '{name}': wrong dtype (expected F32, found {:?})",
-                        tensor.dtype()
-                    ));
+                    push(
+                        &mut problems,
+                        &mut omitted,
+                        format!(
+                            "tensor '{name}': wrong dtype (expected F32, found {:?})",
+                            tensor.dtype()
+                        ),
+                    );
                 }
                 if tensor.shape() != shape.as_slice() {
-                    problems.push(format!(
-                        "tensor '{name}': wrong shape (expected {}, found {})",
-                        shape_excerpt(shape),
-                        shape_excerpt(tensor.shape())
-                    ));
+                    push(
+                        &mut problems,
+                        &mut omitted,
+                        format!(
+                            "tensor '{name}': wrong shape (expected {}, found {})",
+                            shape_excerpt(shape),
+                            shape_excerpt(tensor.shape())
+                        ),
+                    );
                 }
             }
             // The expected name/shape here are the spec's own (grammar-bounded
             // for parsed specs) — but the invariant is provenance-free.
-            Err(_) => problems.push(format!(
-                "missing tensor '{}' (expected {})",
-                bounded_excerpt(name),
-                shape_excerpt(shape)
-            )),
+            Err(_) => push(
+                &mut problems,
+                &mut omitted,
+                format!(
+                    "missing tensor '{}' (expected {})",
+                    bounded_excerpt(name),
+                    shape_excerpt(shape)
+                ),
+            ),
         }
     }
 
     for name in parsed.names() {
         if !expected_names.contains(name) {
             // Issue #23: an unknown header key is untrusted text.
-            problems.push(format!("unexpected tensor '{}'", bounded_excerpt(name)));
+            push(
+                &mut problems,
+                &mut omitted,
+                format!("unexpected tensor '{}'", bounded_excerpt(name)),
+            );
         }
     }
 
     if problems.is_empty() {
+        debug_assert_eq!(omitted, 0, "nothing omitted when nothing is wrong");
         Ok(())
     } else {
-        Err(KatakuriError::WeightLayoutMismatch {
-            detail: problems.join("\n"),
-        })
+        let mut detail = problems.join("; ");
+        if omitted > 0 {
+            let tail = format!("; ... and {omitted} more (omitted from this diagnostic)");
+            detail.push_str(&tail);
+        }
+        Err(KatakuriError::WeightLayoutMismatch { detail })
     }
 }
 
@@ -550,5 +655,49 @@ mod fifo_tests {
             Err(other) => panic!("unexpected error: {other:?}"),
         }
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod path_excerpt_tests {
+    use super::*;
+
+    /// The identifying part of a path is its END (the file name); the prefix
+    /// is usually a volatile temp dir. An excerpt that keeps the head hides
+    /// the only part a human needs — found by `symlinks_reject_…` breaking
+    /// when its 62-char path was cut before `link.safetensors`.
+    #[test]
+    fn path_excerpt_keeps_the_tail_so_the_file_name_survives() {
+        let long = format!(
+            "/tmp/katakuri-checkpoint-test-4111945-symlink-62/{}",
+            "p".repeat(40)
+        );
+        let out = path_excerpt(Path::new(&long));
+        assert!(
+            out.contains(&"p".repeat(40)),
+            "the file name must survive: {out:?}"
+        );
+        assert!(
+            out.contains(&format!("({} bytes)", long.len())),
+            "true length stamped: {out:?}"
+        );
+    }
+
+    #[test]
+    fn path_excerpt_leaves_short_paths_unchanged() {
+        let short = "/tmp/x/link.safetensors";
+        assert_eq!(path_excerpt(Path::new(short)), short);
+    }
+
+    #[test]
+    fn path_excerpt_is_bounded_for_a_100kb_path() {
+        let huge = "p".repeat(100_000);
+        let out = path_excerpt(Path::new(&huge));
+        assert!(
+            out.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES * 10 + 48,
+            "{} bytes",
+            out.len()
+        );
+        assert!(out.contains("(100000 bytes)"), "{out:?}");
     }
 }

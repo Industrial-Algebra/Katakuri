@@ -77,10 +77,9 @@
 //! because this module is file I/O plus digest verification on top of it.
 
 use crate::checkpoint::{
-    META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, ParsedTensor, TrustPolicy,
-    check_metadata_convention, data_section, read_checkpoint,
+    META_SPEC, ParsedTensor, TrustPolicy, check_metadata_convention, data_section, read_checkpoint,
+    verify_model_hash, verify_schema_hash,
 };
-use crate::digest::artifact_sha256;
 use crate::error::{KatakuriError, NonfiniteKind};
 pub use crate::error::{
     MAX_DIAGNOSTIC_EXCERPT_BYTES, MAX_DIAGNOSTIC_SHAPE_DIMS, bounded_excerpt, shape_excerpt,
@@ -568,33 +567,13 @@ pub fn load_optimizer_state(
 
     let validated = state.validate_optimizer_state(spec)?;
 
+    // Hash checks live in `checkpoint` (shared producers with `load_validated`):
+    // full-string comparison, bounded rendering of the declared side.
     if policy.verify_model_hash {
-        let actual = artifact_sha256(data_section(&bytes)?);
-        let expected = state
-            .metadata
-            .get(META_MODEL_HASH)
-            .map_or("<absent>", String::as_str);
-        if expected != actual {
-            return Err(KatakuriError::ModelHashMismatch {
-                expected: expected.to_string(),
-                actual,
-            }
-            .into());
-        }
+        verify_model_hash(&state.metadata, data_section(&bytes)?)?;
     }
     if policy.verify_schema_hash {
-        let actual = artifact_sha256(spec.canonical_json().as_bytes());
-        let expected = state
-            .metadata
-            .get(META_SCHEMA_HASH)
-            .map_or("<absent>", String::as_str);
-        if expected != actual {
-            return Err(KatakuriError::SchemaHashMismatch {
-                expected: expected.to_string(),
-                actual,
-            }
-            .into());
-        }
+        verify_schema_hash(&state.metadata, spec)?;
     }
 
     if policy.reject_nonfinite {
@@ -628,7 +607,7 @@ fn scan_nonfinite(tensors: &[ParsedTensor]) -> Result<(), KatakuriError> {
                 continue;
             };
             return Err(KatakuriError::NonfiniteTensorValue {
-                tensor: tensor.name.clone(),
+                tensor: bounded_excerpt(&tensor.name),
                 which,
             });
         }

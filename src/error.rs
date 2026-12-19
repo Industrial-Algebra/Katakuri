@@ -3,6 +3,15 @@
 
 //! Central error type for Katakuri.
 //!
+//! # Doc links in this module
+//!
+//! This module is compiled under EVERY feature combination. Intra-doc links
+//! to feature-gated items (`crate::checkpoint`, `crate::optimizer`,
+//! `crate::hub`, `crate::digest`) are unresolved in the configurations that
+//! do not enable them — and the strict per-feature rustdoc gate in CI fails
+//! on exactly that. Refer to gated items by plain code span
+//! (`katakuri::checkpoint::…`), never by `[…]` link. This bit PR #25 twice.
+//!
 //! One error enum for the whole crate, per IA conventions. Variants arrive
 //! slice-by-slice with TDD: each variant exists because a test names its
 //! failure mode. The S1 set covers safetensors validation failures and the
@@ -60,8 +69,16 @@ pub fn shape_excerpt(shape: &[usize]) -> String {
 /// At most [`MAX_DIAGNOSTIC_EXCERPT_BYTES`] input bytes are kept (truncated on
 /// a UTF-8 boundary, so multi-byte characters are never split), control
 /// characters are escaped so a diagnostic stays one line, and a truncated
-/// excerpt is stamped with the input's true byte length. Short printable
-/// input is returned unchanged.
+/// excerpt is stamped with the input's true byte length.
+///
+/// # This is a lossy rendering, not the identifier
+///
+/// Escaping applies to EVERY input, short or long (PR #25 round 1, P2):
+/// `a'b` (3 bytes) renders as `a\'b` (4). A public error field holding an
+/// excerpt is therefore diagnostic text — never a lookup key, never
+/// byte-equal to the original unless the original is plain printable ASCII
+/// without `'`, `"`, or `\`. Compare against the raw value you already hold;
+/// use the excerpt to show a human.
 ///
 /// Bounded output: escaping can expand one control character to as much as
 /// `\u{10ffff}`, so the result is at most
@@ -261,11 +278,17 @@ pub enum KatakuriError {
     },
 
     /// A parsed weight set diverges from the spec's layout manifest.
-    /// `detail` lists every divergence found (missing, unexpected,
-    /// wrong-shape, wrong-dtype), one per line.
+    ///
+    /// `detail` lists the divergences found (missing, unexpected,
+    /// wrong-shape, wrong-dtype) as a single line, up to a fixed number
+    /// (`katakuri::checkpoint::MAX_LAYOUT_PROBLEMS`, 16); further divergences are
+    /// counted in a trailing `... and N more` clause rather than rendered —
+    /// an unbounded number of bounded items is still unbounded (PR #25
+    /// round 1). Names and shapes inside are bounded excerpts. Fix the
+    /// reported problems and re-run to see the next batch.
     #[error("weight layout mismatch: {detail}")]
     WeightLayoutMismatch {
-        /// All divergences, one per line.
+        /// Divergences, one line, budgeted; see the variant docs.
         detail: String,
     },
 

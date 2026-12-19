@@ -217,10 +217,32 @@ nor a shape's rank (`[1, 1, …]` with 100,000 dims is a legal shape with a
 | list of names | `name_list_excerpt`: ≤ `MAX_DIAGNOSTIC_NAME_LIST` (4) entries, each bounded, then `... and N more` with the true remainder |
 
 All three helpers are public: consumers writing their own diagnostics against
-this convention use the same caps rather than inventing their own.
+this convention use the same caps rather than inventing their own. Since
+issue #23 they live in `katakuri::error` (feature-free, so S1 and the
+checkpoint loader can bound at the source) and are re-exported here — the
+`katakuri::optimizer::{bounded_excerpt, shape_excerpt, MAX_DIAGNOSTIC_…}`
+surface is unchanged.
+
+**Excerpt fields are diagnostic text, not identifiers.** Escaping applies to
+every input, short or long: `a'b` renders as `a\'b`. A public error field that
+holds an excerpt is lossy — never byte-equal to the original unless the
+original is plain printable ASCII without `'`, `"`, or `\`. Compare against
+the raw value you already hold; show the excerpt to a human.
 
 Scope of the guarantee: **every field of every `OptimizerStateError`
-constructor is bounded, with no provenance assumption.** Two lessons are
+constructor is bounded, with no provenance assumption — including the
+`Checkpoint` passthrough**, whose S1/S5 producers bound at the source
+(issue #23), and including *how many* problems an aggregate diagnostic
+renders: a fixed number, then a counted remainder. Three further lessons are
+folded in:
+
+- *Serializing a JSON value is quoting it.* `got {entry}` on a 100 KB string
+  is a 100 KB diagnostic; report the value's kind, never its contents.
+- *A caller-supplied path is untrusted text.* It is rendered tail-biased
+  (the file name is the identifying part) with the true length stamped.
+- *The declared side of a hash comparison is attacker-chosen.* Compare the
+  full strings — a truncated compare would let two oversized declarations
+  collide — and bound only the rendering. Two lessons are
 folded in here:
 
 - *Names and shapes are untrusted even when they look structural.* S1 bounds
