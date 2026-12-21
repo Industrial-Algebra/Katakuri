@@ -1481,6 +1481,13 @@ mod parser_message_tests {
             // parsing it back recovers exactly that value. Classify it.
             let printed: f64 = literal.parse().expect("a finite literal");
             assert!(printed.is_finite(), "{token} -> {literal}");
+            // and that IS the value serde parsed: its own f64 target agrees,
+            // for every value of the scan, under either build
+            assert_eq!(
+                serde_json::from_str::<f64>(&token).ok(),
+                Some(printed),
+                "{token} -> {literal}: the printed value is not the parsed one"
+            );
             // FIXED for zero and for magnitudes from 1e-5 up to below 1e16,
             // SCIENTIFIC outside them — on both sides of each boundary in
             // the fixtures above, and here on every value printed
