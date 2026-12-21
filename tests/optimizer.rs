@@ -1839,14 +1839,30 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
 
 #[test]
 fn r2_name_list_excerpt_is_bounded_in_rendered_bytes() {
-    // 4 names of 64 control chars: each excerpt expands ~6x → 1,542 bytes.
-    let ctrl = "\u{1f}".repeat(64);
-    let out = name_list_excerpt(&[ctrl.as_str(); 4]);
-    assert!(out.len() <= MAX_DIAGNOSTIC_BYTES, "{} bytes", out.len());
-    // the omitted entries are still COUNTED
-    assert!(out.contains("more"), "{out}");
-    // and a plain short list is unchanged (the common case)
+    // Budget = 1024 − 48 (widest remainder clause) = 976 B. Each entry is a
+    // bounded excerpt + 2 B per `, ` join.
+    //
+    // Four DISTINCT 64-byte control-char names (a 2-digit marker at offset
+    // 60) each render as 60×`\u{1f}` + 2 digits + 2×`\u{1f}` = 374 chars:
+    //   374 + (2 + 374) = 750 ≤ 976, a third needs 376 more → 1126 > 976.
+    // Exactly two render; the remainder is exactly 2. The expected string is
+    // built by escaping the names here, not by calling the code under test.
+    let name = |i: usize| format!("{}{i:02}{}", "\u{1f}".repeat(60), "\u{1f}".repeat(2));
+    let escaped = |s: &str| s.chars().flat_map(char::escape_debug).collect::<String>();
+    let (n0, n1, n2, n3) = (name(0), name(1), name(2), name(3));
+    assert_eq!(
+        name_list_excerpt(&[&n0, &n1, &n2, &n3]),
+        format!("{}, {}, ... and 2 more", escaped(&n0), escaped(&n1))
+    );
+
+    // Short names: the ENTRY cap binds first — 4 shown, the rest counted.
+    let short: Vec<String> = (0..10).map(|i| format!("n{i}")).collect();
+    let refs: Vec<&str> = short.iter().map(String::as_str).collect();
+    assert_eq!(name_list_excerpt(&refs), "n0, n1, n2, n3, ... and 6 more");
+
+    // A list that fits is unchanged — no remainder clause (the common case).
     assert_eq!(name_list_excerpt(&["a", "b"]), "a, b");
+    assert_eq!(name_list_excerpt(&["a"]), "a");
 }
 
 // ── Round 2 review (PR #25): P3 — the stamped length is the ORIGINAL's ────

@@ -675,6 +675,7 @@ pub enum OptimizerStateError {
     /// other (or neither). Partial optimizer state is never accepted.
     #[error("parameter '{param}' is missing its {moment} tensor")]
     MissingMoment {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The parameter whose moments are incomplete.
         param: String,
         /// Which moment is absent.
@@ -687,6 +688,7 @@ pub enum OptimizerStateError {
     /// parameter.
     #[error("unexpected tensor '{name}' in an optimizer-state checkpoint")]
     UnexpectedTensor {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The unexpected tensor's name.
         name: String,
     },
@@ -696,6 +698,8 @@ pub enum OptimizerStateError {
     /// it — never a partial weight set.
     #[error("ambiguous optimizer-state checkpoint: {detail}")]
     PartialParameters {
+        /// Diagnostic text ending in a `name_list_excerpt` — each name is an excerpt
+        /// and the list is byte-budgeted; lossy, not the raw names.
         /// Which parameter tensors are missing.
         detail: String,
     },
@@ -704,8 +708,11 @@ pub enum OptimizerStateError {
     /// spec's dtype/shape.
     #[error("parameter tensor '{tensor}': {detail}")]
     ParameterMismatch {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The offending parameter tensor.
         tensor: String,
+        /// Diagnostic text; any untrusted value in it is a bounded excerpt
+        /// ([`bounded_excerpt`]) — lossy, not the raw value.
         /// What diverged.
         detail: String,
     },
@@ -731,6 +738,7 @@ pub enum OptimizerStateError {
     /// A moment's dtype differs from its parameter's dtype.
     #[error("moment '{tensor}': wrong dtype (expected {expected:?}, found {actual:?})")]
     MomentDtypeMismatch {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The offending moment tensor.
         tensor: String,
         /// The parameter's dtype.
@@ -742,6 +750,7 @@ pub enum OptimizerStateError {
     /// A required convention metadata key is absent.
     #[error("required optimizer metadata '{key}' is absent")]
     MissingMetadata {
+        /// A constant metadata key name this crate defines — not untrusted text.
         /// The absent metadata key.
         key: String,
     },
@@ -750,8 +759,11 @@ pub enum OptimizerStateError {
     /// as a `u32`, `step` as a `u64`).
     #[error("optimizer metadata '{key}' is malformed: {detail}")]
     MalformedMetadata {
+        /// A constant metadata key name this crate defines — not untrusted text.
         /// The offending metadata key.
         key: String,
+        /// Diagnostic text; any untrusted value in it is a bounded excerpt
+        /// ([`bounded_excerpt`]) — lossy, not the raw value.
         /// What the value should have been.
         detail: String,
     },
@@ -767,6 +779,7 @@ pub enum OptimizerStateError {
     /// `optimizer` names an optimizer this convention does not cover.
     #[error("unsupported optimizer '{found}' (only \"adamw\" is defined)")]
     UnsupportedOptimizer {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The optimizer name found in metadata.
         found: String,
     },
@@ -777,6 +790,7 @@ pub enum OptimizerStateError {
     /// here.
     #[error("optimizer state does not belong to this model: {detail}")]
     SpecMismatch {
+        /// A fixed message; it carries no untrusted text.
         /// What diverged.
         detail: String,
     },

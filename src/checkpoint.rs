@@ -371,15 +371,17 @@ fn path_excerpt(path: &Path) -> String {
         let kept = String::from_utf8_lossy(bytes);
         return kept.chars().flat_map(char::escape_debug).collect();
     }
-    // Long path: keep the LAST `CAP` bytes, backing up to a UTF-8 boundary
-    // so no char is split. Non-UTF-8 tails decode lossily — only here, on ≤CAP
-    // bytes — so the allocation is bounded by the cap, never by the path.
+    // Long path: keep the LAST `CAP` bytes. Align only the START to a
+    // character boundary, by backing up over continuation bytes (at most 3)
+    // to the lead byte — so a multi-byte character is never split. Nothing
+    // here requires the tail to validate: whatever is invalid inside it decodes
+    // lossily below — on ≤ `CAP + 3` bytes — so the allocation is bounded by
+    // the cap, never by the path. (PR #25 round 3, P3: the first version
+    // required the whole suffix to validate, so one invalid byte at the end
+    // slid the start forward through valid characters.)
     let mut start = true_len - CAP;
-    while start < true_len && std::str::from_utf8(&bytes[start..]).is_err() {
-        start += 1;
-        if true_len - start < CAP / 4 {
-            break;
-        } // hopeless tail: accept lossy
+    while start > 0 && bytes[start] & 0xC0 == 0x80 {
+        start -= 1;
     }
     let kept = String::from_utf8_lossy(&bytes[start..]);
     let mut out = String::with_capacity(CAP * 10 + 48);
@@ -783,5 +785,50 @@ mod path_excerpt_tests_r2 {
             out.contains("(100000 bytes)"),
             "ORIGINAL length stamped: {out:?}"
         );
+    }
+    /// PR #25 round 3, P3: the boundary loop required the WHOLE kept tail to
+    /// validate, so a single invalid byte at the END slid the start forward
+    /// through valid characters — 49×x + é + 13 digits + FF rendered as
+    /// `…<FFFD>1234567890123<FFFD>`, losing 48 x's and splitting é.
+    #[test]
+    fn r3_invalid_byte_at_the_end_does_not_split_valid_characters_before_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut raw = vec![b'x'; 49];
+        raw.extend_from_slice("é".as_bytes());
+        raw.extend_from_slice(b"1234567890123");
+        raw.push(0xFF);
+        assert_eq!(raw.len(), 65);
+        let out = path_excerpt(Path::new(std::ffi::OsStr::from_bytes(&raw)));
+        // The last 64 bytes begin at offset 1 — an ASCII boundary — so
+        // everything after the first `x` is kept; only the FF decodes lossily.
+        let expected = format!("…{}é1234567890123\u{FFFD} (65 bytes)", "x".repeat(48));
+        assert_eq!(out, expected);
+    }
+
+    /// A multi-byte character straddling the start boundary is kept whole:
+    /// the start backs up to the lead byte (at most 3 bytes), never forward.
+    #[test]
+    fn r3_start_boundary_backs_up_to_the_lead_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut raw = "é".as_bytes().to_vec(); // offsets 0..2
+        raw.extend_from_slice(&[b'y'; 63]); // 65 bytes total
+        let out = path_excerpt(Path::new(std::ffi::OsStr::from_bytes(&raw)));
+        // start = 65 − 64 = 1 lands INSIDE é → back up to 0.
+        let expected = format!("…é{} (65 bytes)", "y".repeat(63));
+        assert_eq!(out, expected);
+    }
+
+    /// Invalid bytes that fall BEFORE the kept tail are never rendered at all.
+    #[test]
+    fn r3_invalid_bytes_outside_the_kept_tail_are_not_rendered() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut raw = vec![0xFF; 50];
+        raw.extend_from_slice(&[b'x'; 49]);
+        raw.extend_from_slice("é".as_bytes());
+        raw.extend_from_slice(b"1234567890123");
+        assert_eq!(raw.len(), 114);
+        let out = path_excerpt(Path::new(std::ffi::OsStr::from_bytes(&raw)));
+        let expected = format!("…{}é1234567890123 (114 bytes)", "x".repeat(49));
+        assert_eq!(out, expected);
     }
 }

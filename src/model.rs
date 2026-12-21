@@ -18,7 +18,7 @@
 //! `model_type` gating, parse-time bounds, `expected_tensors()` as the
 //! compatibility oracle) — `BertSpec` is deliberately not generalized.
 
-use crate::error::{KatakuriError, bounded_excerpt};
+use crate::error::{KatakuriError, bounded_excerpt, parser_message};
 use crate::safetensors::Dtype;
 use serde_json::{Map, Value};
 
@@ -568,7 +568,8 @@ impl MlpSpec {
         let value: Value = serde_json::from_str(json).map_err(|e| {
             invalid_mlp(format!(
                 "spec is not valid JSON: {}",
-                bounded_excerpt(&e.to_string())
+                // Parser output, kept whole (see `parser_message`).
+                parser_message(&e.to_string())
             ))
         })?;
         let obj = value
@@ -785,6 +786,7 @@ fn fmt_shape(shape: &[usize]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::MAX_DIAGNOSTIC_EXCERPT_BYTES;
     use crate::safetensors::SafeTensors;
     use crate::tokenizer::Tokenizer;
     use serde_json::json;
@@ -1508,6 +1510,28 @@ mod tests {
         assert_eq!(Activation::Tanh.as_str(), "tanh");
         assert_eq!(Activation::GeluErf.as_str(), "gelu_erf");
         assert_eq!(Activation::GeluTanh.as_str(), "gelu_tanh");
+    }
+
+    /// PR #25 round 3, P2: witness for the parse-error site in
+    /// [`MlpSpec::from_json`] — the S1 witness's sibling. The 81-byte serde
+    /// message must survive whole, position included.
+    #[test]
+    fn issue23_mlp_spec_parse_error_keeps_the_parser_message_whole() {
+        let input = "\"\u{1}\"";
+        let raw = serde_json::from_str::<Value>(input)
+            .expect_err("fixture must not parse")
+            .to_string();
+        assert!(
+            raw.len() > MAX_DIAGNOSTIC_EXCERPT_BYTES,
+            "fixture must exceed the 64-byte excerpt cap, got {} bytes: {raw:?}",
+            raw.len()
+        );
+        match MlpSpec::from_json(input) {
+            Err(KatakuriError::MlpSpecParse { detail }) => {
+                assert_eq!(detail, format!("spec is not valid JSON: {raw}"));
+            }
+            other => panic!("expected MlpSpecParse, got {other:?}"),
+        }
     }
 }
 

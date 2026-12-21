@@ -226,31 +226,44 @@ and the checkpoint loader can bound at the source) and are re-exported by
 `katakuri::error`.
 
 **Excerpt fields are diagnostic text, not identifiers.** A public error
-field that holds an excerpt is lossy. Precisely:
+field that holds an excerpt is lossy. Precisely, `bounded_excerpt` renders
+every input with `char::escape_debug`:
 
-- Escaping applies to every input: `'`, `"` and `\` are backslash-escaped
-  and control characters become `\n`, `\u{1f}`, … — in short inputs too.
-  Other non-ASCII passes through unchanged (`bounded_excerpt("é") == "é"`),
-  so "unchanged unless ASCII" would overstate it; the rule is simply that
-  identity is **not guaranteed**.
+- tab, carriage return and newline become `\t`, `\r`, `\n`; `'`, `"` and `\`
+  are backslash-escaped — in short inputs too;
+- control characters, combining marks, format characters, unassigned code
+  points and other non-printable characters become `\u{1f}`, `\u{301}`,
+  `\u{a0}`, …;
+- printable characters pass through, including most non-ASCII text: `é` and
+  `漢` are unchanged, while `a\u{301}` renders as `a\u{301}`.
+
+Do not reason about *when* a value comes through unchanged: identity is
+**not guaranteed**. Three further rules:
+
 - Truncated inputs are cut at 64 bytes and stamped with the ORIGINAL
-  length: `xxxx… (100000 bytes)`.
+  length: `xxxx... (100000 bytes)`.
 - **An excerpt cannot identify which oversized value it came from.** Two
   different 100 KB declared hashes that share their first 64 bytes render
   to the *same* 82-byte `expected` field. Compare against the raw value you
-  already hold; use the excerpt to show a human.
+  already hold; show the excerpt to a human.
+- **Parser messages are not excerpts.** serde's errors are a fixed phrase
+  plus a line and column — parser output, never input bytes — and are kept
+  whole, because the position is the only actionable part. (PR #25 round 3:
+  excerpting one doubled serde's own `\u0000` notation and cut away
+  `at line 1 column 3`.) A control-character escape and a 256-byte cap
+  remain as a provenance-free backstop.
 
-The affected public fields are, by variant: every `String` field of
-`OptimizerStateError` (`param`, `name`, `tensor`, `detail`, `expected`,
-`actual`, `found`, `key`); and on `KatakuriError`, the producers bounded by
-#23 — `InvalidDtype.{tensor,dtype}`, `InvalidTensorInfo.tensor`,
-`InvalidMetadata.reason`, `OverlappingTensors.{first,second}`,
-`TensorNotFound.name`, `HeaderParse.detail`, `UnknownIaMetadata.key`,
-`ProvenanceMalformed.key`, `NonfiniteTensorValue.tensor`,
-`{Schema,Model}HashMismatch.expected` (never `.actual`, which is this
-crate's own digest), `CheckpointIo.{path,detail}`,
-`CheckpointNotRegularFile.path`, and the names/shapes inside
-`WeightLayoutMismatch.detail`.
+The affected public fields — every `String` field of `OptimizerStateError`
+and of the #23-bounded `KatakuriError` variants, each tagged on the field
+itself. By rendering:
+
+| Rendering | Fields |
+|---|---|
+| whole field is an excerpt | `InvalidDtype.{tensor,dtype}`, `InvalidTensorInfo.tensor`, `OffsetOutOfBounds.tensor`, `SizeMismatch.tensor`, `SizeOverflow.tensor`, `OverlappingTensors.{first,second}`, `TensorNotFound.name`, `NonfiniteTensorValue.tensor`, `UnknownIaMetadata.key`, `ProvenanceMalformed.key` (a constant, in practice), `{Schema,Model}HashMismatch.expected`, `MissingMoment.param`, `UnexpectedTensor.name`, `ParameterMismatch.tensor`, `MomentDtypeMismatch.tensor`, `MomentShapeMismatch.{tensor,expected,actual}` (shapes), `UnsupportedOptimizer.found` |
+| message embedding an excerpt | `InvalidMetadata.reason`, `InvalidTensorInfo.reason`, `CheckpointIo.detail`, `WeightLayoutMismatch.detail` (the names and shapes inside it), `MlpSpecParse.detail`, `ParameterMismatch.detail`, `MalformedMetadata.detail`, `MalformedSpecMetadata.detail`, `PartialParameters.detail` (a `name_list_excerpt`) |
+| caller path | `CheckpointIo.path`, `CheckpointNotRegularFile.path` |
+| parser message, kept whole | `HeaderParse.detail`, and the JSON-error case of `MlpSpecParse.detail` |
+| **not** an excerpt — verbatim | `{Schema,Model}HashMismatch.actual` (this crate's own digest), `MissingMetadata.key` and `MalformedMetadata.key` (constants), `SpecMismatch.detail` (a fixed message) |
 
 **Paths** (`CheckpointIo.path`, `CheckpointNotRegularFile.path`) are rendered
 tail-biased — the file name is the identifying part, the prefix usually a

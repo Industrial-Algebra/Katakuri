@@ -34,7 +34,7 @@
 //! [`SafeTensors::upload_to_device`] moves a tensor's bytes into a
 //! `zunesha::Buffer`.
 
-use crate::error::{KatakuriError, bounded_excerpt};
+use crate::error::{KatakuriError, bounded_excerpt, parser_message};
 use serde_json::Value;
 
 /// The JSON kind of a value, for a diagnostic — WITHOUT serializing the
@@ -252,10 +252,13 @@ impl<'a> SafeTensors<'a> {
         let header_end = 8 + usize::try_from(header_len).expect("bounded by len");
         let header: Value = serde_json::from_slice(&bytes[8..header_end]).map_err(|e| {
             KatakuriError::HeaderParse {
-                // `Value`'s parse errors do not echo input (issue #23 probe:
-                // 39–50 bytes whatever the header) — bounded anyway, so the
-                // invariant holds if the parse target ever changes.
-                detail: bounded_excerpt(&e.to_string()),
+                // serde's messages are parser output, not untrusted text:
+                // a fixed phrase plus a line and column, never input bytes.
+                // Kept WHOLE (the position is the actionable part), with a
+                // control-character escape and a hard cap as a provenance-free
+                // backstop. PR #25 round 3: excerpting it here doubled serde's
+                // `\u0000` notation and cut away `at line 1 column 3`.
+                detail: parser_message(&e.to_string()),
             }
         })?;
         let map = header.as_object().ok_or(KatakuriError::HeaderNotAnObject)?;
@@ -775,6 +778,35 @@ mod tests {
                     "detail is {} bytes",
                     detail.len()
                 );
+            }
+            other => panic!("expected HeaderParse, got {other:?}"),
+        }
+    }
+
+    /// PR #25 round 3, P2: this site was classed "equivalent" on a false
+    /// claim ("39–50 bytes whatever the header"). Raw bytes `22 01 22` give
+    /// an 81-byte serde message. The witness pins what that exposed: the
+    /// message must survive WHOLE — excerpting it produced
+    /// `…parsing a string a... (81 bytes)`, doubling serde's notation and
+    /// cutting away `at line 1 column 3`, the only actionable part.
+    #[test]
+    fn issue23_header_parse_detail_keeps_the_parser_message_whole() {
+        let header: &[u8] = &[0x22, 0x01, 0x22];
+        let raw = serde_json::from_slice::<Value>(header)
+            .expect_err("fixture must not parse")
+            .to_string();
+        assert!(
+            raw.len() > MAX_DIAGNOSTIC_EXCERPT_BYTES,
+            "fixture must exceed the 64-byte excerpt cap, got {} bytes: {raw:?}",
+            raw.len()
+        );
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        match SafeTensors::parse(&bytes) {
+            Err(KatakuriError::HeaderParse { detail }) => {
+                assert_eq!(detail, raw, "verbatim, position included");
+                // a position is present — not pinned to a number I guessed
+                assert!(detail.contains(" at line 1 column "), "{detail}");
             }
             other => panic!("expected HeaderParse, got {other:?}"),
         }

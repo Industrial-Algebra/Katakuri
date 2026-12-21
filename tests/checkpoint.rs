@@ -15,7 +15,8 @@
 #![cfg(all(feature = "std", feature = "digest"))]
 
 use katakuri::checkpoint::{
-    META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, META_TRAINING_DATA, TrustPolicy, load_validated,
+    MAX_LAYOUT_PROBLEMS, META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, META_TRAINING_DATA,
+    TrustPolicy, load_validated,
 };
 use katakuri::digest::artifact_sha256;
 use katakuri::error::{KatakuriError, NonfiniteKind};
@@ -999,20 +1000,22 @@ fn r1_actual_shape_of_huge_rank_is_rank_stamped_through_load_validated() {
 
 // ── Round 2 review (PR #25): rendered-byte budget, path escaping ═───
 
-#[test]
-fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
-    // 16 problems of a 62-byte control-char name: each excerpt is "bounded"
-    // at 64 input bytes but escape_debug expands \u{1f} ~6x — 16 of them
-    // were 6,406 bytes. The budget must count RENDERED bytes.
+/// A checkpoint with `count` unexpected tensors named by `name(i)`, each a
+/// 4-byte F32 on its own span, loaded under the strict policy. Returns the
+/// `WeightLayoutMismatch` (the `detail` carries the remainder clause).
+fn layout_mismatch_with_extras(count: usize, name: impl Fn(usize) -> String) -> KatakuriError {
     let spec_ = spec(2, &[3], "relu");
-    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let base = CheckpointBuilder::new(spec_).build();
     let header_len = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
     let mut header: Value = serde_json::from_slice(&base[8..8 + header_len]).expect("header");
     let data_len = base.len() - 8 - header_len;
     let mut extra = Vec::new();
-    for i in 0..100 {
-        let name = format!("{}{i:02}", "\u{1f}".repeat(62));
-        header[name] = json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len + 4 * i, data_len + 4 * i + 4] });
+    for i in 0..count {
+        header[name(i)] = json!({
+            "dtype": "F32",
+            "shape": [1],
+            "data_offsets": [data_len + 4 * i, data_len + 4 * i + 4],
+        });
         extra.extend_from_slice(&0.0_f32.to_le_bytes());
     }
     let hb = serde_json::to_vec(&header).expect("reserialize");
@@ -1020,22 +1023,107 @@ fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
     out.extend_from_slice(&hb);
     out.extend_from_slice(&base[8 + header_len..]);
     out.extend_from_slice(&extra);
-    let error = match load(&out, "r2-layout-bytes", &strict_policy()) {
-        Ok(l) => panic!("expected rejection, got {l:?}"),
+    match load(&out, "r3-layout", &strict_policy()) {
+        Ok(ok) => panic!("expected rejection, got {ok:?}"),
         Err(e @ KatakuriError::WeightLayoutMismatch { .. }) => e,
         Err(other) => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    }
+}
+
+/// Number of problems actually rendered into a layout `detail`.
+fn layout_rendered(detail: &str) -> usize {
+    detail.matches("unexpected tensor '").count()
+}
+
+/// The omitted count as written in the remainder clause, parsed independently
+/// of the producer: `; ... and N more (omitted from this diagnostic)`.
+fn layout_omitted(detail: &str) -> usize {
+    let tail = "; ... and ";
+    let at = detail.rfind(tail).expect("a remainder clause");
+    let digits: String = detail[at + tail.len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    assert!(
+        detail.ends_with(" more (omitted from this diagnostic)"),
+        "{digits}"
+    );
+    digits.parse().expect("an integer count")
+}
+
+/// The complete `Display` of a layout mismatch is within the cap and on one
+/// line, and its remainder is EXACT.
+fn assert_layout_detail(error: &KatakuriError, total: usize, rendered: usize, omitted: usize) {
+    let KatakuriError::WeightLayoutMismatch { detail } = error else {
+        panic!("not a layout mismatch: {error:?}")
     };
     let full = error.to_string(); // the complete Display, prefix included
     assert!(
         full.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
-        "full Display is {} bytes",
+        "full Display is {} bytes:\n{full}",
         full.len()
     );
-    assert!(full.lines().count() == 1, "one line");
+    assert_eq!(full.lines().count(), 1, "one line:\n{full}");
+    assert_eq!(
+        layout_rendered(detail),
+        rendered,
+        "rendered count (hand-derived) — tail: {}",
+        &detail[detail.len().saturating_sub(160)..]
+    );
+    assert_eq!(layout_omitted(detail), omitted, "remainder (hand-derived)");
+    assert_eq!(
+        layout_rendered(detail) + layout_omitted(detail),
+        total,
+        "rendered + omitted must equal the number of problems"
+    );
+}
+
+#[test]
+fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
+    // Budget = 1024 − 24 (Display prefix) − 60 (remainder clause) = 940 B.
+    // Each entry is `unexpected tensor '<name>'` + 2 B per `; ` join.
+    //
+    // `unexpected tensor '` is 19 B; an entry is 19 + name + 1 for `'`.
+    //
+    // Escape-heavy: 62 control chars + 2 digits = a 64-byte name that renders
+    // as 62×`\u{1f}` + 2 digits = 374 chars, so an entry is 394 B:
+    //   394 + (2 + 394) = 790 ≤ 940, a third needs 396 more → 1186 > 940.
+    // Exactly 2 render, 98 are omitted.
+    let error = layout_mismatch_with_extras(100, |i| format!("{}{i:02}", "\u{1f}".repeat(62)));
+    assert_layout_detail(&error, 100, 2, 98);
+
+    // Plain ASCII: 62×x + 2 digits = a 64-byte name → an entry is 84 B:
+    //   84 + 9 × 86 = 858 ≤ 940, an eleventh needs 86 more → 944 > 940.
+    // Exactly 10 render, 90 are omitted. (The round-2 insertion-count budget
+    // of 16 would have rendered 16 and been 1,398 B.)
+    let error = layout_mismatch_with_extras(100, |i| format!("{}{i:02}", "x".repeat(62)));
+    assert_layout_detail(&error, 100, 10, 90);
+
+    // Tiny names: every entry fits, so the ENTRY cap binds first — 16
+    // rendered, 84 omitted. Pins that the count cap still exists.
+    let error = layout_mismatch_with_extras(100, |i| format!("t{i:02}"));
+    assert_layout_detail(&error, 100, MAX_LAYOUT_PROBLEMS, 100 - MAX_LAYOUT_PROBLEMS);
+
+    // Mixed sizes (order-dependent): the bound and the invariant hold even
+    // where the exact split is not hand-derivable.
+    let error = layout_mismatch_with_extras(100, |i| {
+        if i % 2 == 0 {
+            format!("{}{i:02}", "x".repeat(62))
+        } else {
+            format!("{}{i:02}", "\u{1f}".repeat(62))
+        }
+    });
+    let KatakuriError::WeightLayoutMismatch { detail } = &error else {
+        unreachable!()
+    };
+    let r = layout_rendered(detail);
+    let o = layout_omitted(detail);
+    assert_eq!(r + o, 100, "rendered + omitted == total");
+    assert!((3..=10).contains(&r), "a plausible split: rendered {r}");
     assert!(
-        full.contains("omitted"),
-        "remainder is counted: {}",
-        full.chars().take(120).collect::<String>()
+        error.to_string().len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes",
+        error.to_string().len()
     );
 }
 
@@ -1075,7 +1163,6 @@ fn assert_within_cap(label: &str, err: &dyn std::fmt::Display) {
 fn r2_every_untrusted_channel_is_bounded_through_both_loaders() {
     let spec = spec(2, &[3], "relu");
     let huge = HUGE.repeat(100_000);
-    let policy = permissive_policy();
     let mut channels: Vec<(&str, Vec<u8>)> = Vec::new();
 
     // Metadata channels: key unknown-to-us, spec, declared hashes, provenance.
@@ -1109,7 +1196,7 @@ fn r2_every_untrusted_channel_is_bounded_through_both_loaders() {
     let base = CheckpointBuilder::new(spec.clone()).build();
     let n = u64::from_le_bytes(base[0..8].try_into().unwrap()) as usize;
     let (header_bytes, data) = base.split_at(8 + n);
-    let mut header: BTreeMap<String, Value> = serde_json::from_slice(&header_bytes[8..]).unwrap();
+    let header: BTreeMap<String, Value> = serde_json::from_slice(&header_bytes[8..]).unwrap();
     let data = data.to_vec();
     let first_key = header
         .keys()
