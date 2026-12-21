@@ -214,7 +214,7 @@ nor a shape's rank (`[1, 1, …]` with 100,000 dims is a legal shape with a
 |---|---|
 | metadata value, tensor name, declared digest, caller-supplied I/O error text | `bounded_excerpt`: ≤ `MAX_DIAGNOSTIC_EXCERPT_BYTES` (64) input bytes, cut on a UTF-8 boundary, every character passed through `char::escape_debug` (a diagnostic stays one line), true byte length stamped when truncated |
 | malformed spec detail (`MlpSpecParse.detail`, passed through unchanged as `MalformedSpecMetadata.detail`) | a message naming the field and the problem; any offending value inside it is a `bounded_excerpt` — the message itself is not limited to 64 bytes |
-| parser error text (`HeaderParse.detail`, and invalid JSON inside `MlpSpecParse.detail`) | `parser_message`: kept whole, control characters escaped, at most 256 rendered bytes — a last-resort backstop no sampled serde message reaches |
+| parser error text (`HeaderParse.detail`, and invalid JSON inside `MlpSpecParse.detail`) | `parser_message`: kept whole and verbatim, control characters escaped; if it ever exceeded 256 bytes the whole field — head, tail and length stamp — would still fit in 256 — a last-resort backstop no sampled serde message reaches |
 | shape | `shape_excerpt`: ≤ `MAX_DIAGNOSTIC_SHAPE_DIMS` (8) dims, true rank stamped when truncated |
 | list of names | `name_list_excerpt`: ≤ `MAX_DIAGNOSTIC_NAME_LIST` (4) entries, each bounded, then `... and N more` with the true remainder |
 
@@ -257,8 +257,10 @@ Do not reason about *when* a value comes through unchanged: identity is
   own `\u0000` notation and cut away `at line 1 column 3`.) The one input
   serde ever echoes is a single integer literal, and only under the
   `arbitrary_precision` feature's private-number path — at most 20 digits.
-  A control-character escape and a cap on the **rendered** size (256 bytes)
-  remain as a last-resort backstop.
+  A control-character escape and a cap on the **rendered** size (256 bytes,
+  the whole field: head, tail and length stamp) remain as a last-resort
+  backstop. Should it ever trip, the cut keeps the tail — `<head> ...
+  <tail> ... (N bytes)` — because the tail is the position.
 
 The affected public fields — every `String` field of `OptimizerStateError`
 and of the #23-bounded `KatakuriError` variants, each tagged on the field
