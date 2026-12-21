@@ -159,10 +159,12 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// the same feature, range and depth limits as the document itself, each
 /// parse counting its own depth and reporting the reparsed text's OWN
 /// coordinates, bounded by that text's length — itself never more than the
-/// document's. Nested 128 deep is `recursion limit exceeded at line 1
-/// column 128` (127 parses), and valid JSON `1e999` is `number out of
-/// range`. And an inner
-/// document carrying a private key behaves as the outer one — its type
+/// document's. Nested 128 levels deep is `recursion limit exceeded at line
+/// 1 column …`, the column being where the 128th level opens — 128 for
+/// nested arrays, 636 for nested `{"x":…}` objects (127 levels parse). A
+/// number that overflows f64, `1e999`, is `number out of range` unless
+/// `arbitrary_precision` is on, when it parses. And an inner document
+/// carrying a private key behaves as the outer one — its type
 /// error is raised BEFORE trailing garbage is reached (a string holding
 /// `{"…RawValue":42} x` gives ``invalid type: integer `42`, …``, although it
 /// is not valid JSON). An inner scalar may thus be echoed, as a bounded
@@ -756,6 +758,18 @@ mod bounded_excerpt_size_tests {
             format!("{}... ({N} bytes)", "x".repeat(61))
         );
         assert_eq!(bounded_excerpt(&split3).len(), 61 + STAMP);
+        // A split TWO-byte character: 63 x's, then `é` (bytes 63 and 64) —
+        // the cut backs up one byte and keeps the 63. The same length as the
+        // 81-byte row above, different content: a renderer that steps
+        // FORWARD past a split two-byte character keeps the `é`, and only
+        // the whole rendering shows it. (Round 10, P3.)
+        let split_2 = format!("{}é{}", "x".repeat(63), "y".repeat(N - 65));
+        assert_eq!(split_2.len(), N);
+        assert_eq!(
+            bounded_excerpt(&split_2),
+            format!("{}... ({N} bytes)", "x".repeat(63))
+        );
+        assert_eq!(bounded_excerpt(&split_2).len(), 63 + STAMP);
         assert_eq!(
             bounded_excerpt(&'\''.to_string().repeat(N)).len(),
             64 * 2 + STAMP,
@@ -1563,8 +1577,10 @@ mod parser_message_tests {
     ///   feature, range and depth limits as the document itself, each parse
     ///   counting its own depth and reporting the reparsed text's own
     ///   coordinates, bounded by that text's length (127 levels of nesting
-    ///   parse, 128 do not; the column is the string's, not the document's);
-    ///   and an inner document carrying a
+    ///   parse, 128 do not; the column is the string's, and is where the
+    ///   128th level opens — 128 for nested arrays, 636 for nested
+    ///   `{"x":…}` objects; `1e999` is out of range only without
+    ///   `arbitrary_precision`); and an inner document carrying a
     ///   private key behaves as if it were the outer one — its type error is
     ///   raised BEFORE trailing garbage is reached, so `{"…RawValue":42} x`
     ///   is ``invalid type: integer `42`, …`` although it is not valid JSON
@@ -2049,39 +2065,85 @@ mod parser_message_tests {
             }
         }
 
-        // The reparse counts its OWN depth, and reports ITS OWN coordinates:
-        // a document nested 100 deep that holds a string nested 100 deep
-        // parses — 200 levels in all, where the document alone is stopped at
-        // its 128th — and the string's 128th level is still refused, at the
-        // same limit as the document's, reporting the STRING's column 128 —
-        // the document's 263rd byte, but counted from the string's start.
-        let inner_text =
-            |levels: usize| format!("\"{}0{}\"", "[".repeat(levels), "]".repeat(levels));
-        let nested = |levels: usize| {
-            format!(
-                "[{}{{\"{RAW}\":{}}}]{}",
-                "[".repeat(100),
-                inner_text(levels),
-                "]".repeat(100)
-            )
+        // The reparse counts its OWN depth, and reports ITS OWN coordinates.
+        // A document of 100 nested arrays around the object — 101 containers
+        // — that holds a string of 100 nested arrays parses: 201 levels in
+        // all, where the document alone is stopped at its 128th. The string's
+        // 128th level is still refused, at the same limit as the document's,
+        // and the position reported is the STRING's own: the column is where
+        // its 128th level opens, which depends on the shape — 128 for nested
+        // arrays, 636 for nested `{"x":…}` objects — while that byte is some
+        // other byte of the document. (Round 10, P2: the first version of
+        // this carried a stray bracket — 102 containers, 202 levels — and
+        // checked a byte that happened to be `[` as well.)
+        let arrays = |levels: usize| "[".repeat(levels);
+        let inner_text = |levels: usize| format!("\"{}0{}\"", arrays(levels), "]".repeat(levels));
+        // the document up to the value's opening quote; the string's first
+        // byte is byte `prefix.len() + 2` of the document
+        let prefix = format!("{}{{\"{RAW}\":", arrays(100));
+        // the object closed, then the arrays
+        let close = format!("}}{}", "]".repeat(100));
+        let nested = |levels: usize| format!("{prefix}{}{close}", inner_text(levels));
+        // depth is counted, not assumed: open containers, in each text — and
+        // every one of them closed
+        let depth_of = |text: &str| text.bytes().filter(|b| *b == b'[' || *b == b'{').count();
+        let balanced = |text: &str| {
+            let mut open = 0isize;
+            for b in text.bytes() {
+                open += isize::from(b == b'[' || b == b'{') - isize::from(b == b']' || b == b'}');
+                assert!(open >= 0, "closed before opened");
+            }
+            open == 0
         };
+        assert!(
+            balanced(&nested(0)) && balanced(&nested(100)),
+            "well formed"
+        );
+        assert_eq!(depth_of(&nested(0)), 101, "the document alone");
+        assert_eq!(depth_of(&inner_text(100)), 100, "the string alone");
+        assert_eq!(depth_of(&nested(100)), 201, "both");
         if active.raw_value {
             assert!(
                 serde_json::from_str::<serde_json::Value>(&nested(100)).is_ok(),
                 "each parse counts its own depth"
             );
             let document = nested(128);
-            let failing_byte = 100 + 2 + RAW.len() + 2 + 1 + 128;
-            assert!(
-                document.as_bytes()[failing_byte - 1] == b'[',
-                "{failing_byte}"
+            // the string's 128th byte is an opening bracket whose NEXT byte is
+            // the leaf — that identifies the offset; a lone `[` does not
+            let ordinal = prefix.len() + 1 + 128;
+            assert_eq!(
+                &document.as_bytes()[ordinal - 1..ordinal + 1],
+                b"[0",
+                "the string's 128th byte, counted in the document"
             );
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&document)
                     .err()
                     .map(|e| e.to_string()),
-                // the string's own 128th byte, not the document's
-                Some("recursion limit exceeded at line 1 column 128".to_string())
+                // the string's own column — where its 128th level opens
+                Some(format!(
+                    "recursion limit exceeded at line 1 column {}",
+                    ordinal - prefix.len() - 1
+                ))
+            );
+            // the same limit, a different shape: nested objects are five
+            // bytes a level, so the 128th opens at the string's byte 636.
+            // That text carries quotes, so it is made a JSON string literal
+            // the way serde makes one — not by hand.
+            let level = "{\"x\":";
+            let text = format!("{}0{}", level.repeat(128), "}".repeat(128));
+            let objects = serde_json::to_string(&text).unwrap();
+            let document = format!("{prefix}{objects}{close}");
+            assert!(balanced(&document), "well formed");
+            assert_eq!(depth_of(&text), 128, "the string alone");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&document)
+                    .err()
+                    .map(|e| e.to_string()),
+                Some(format!(
+                    "recursion limit exceeded at line 1 column {}",
+                    level.len() * 127 + 1
+                ))
             );
         }
 

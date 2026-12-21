@@ -302,9 +302,12 @@ Do not reason about *when* a value comes through unchanged: identity is
   JSON is reparsed under the same feature, range and depth limits as the
   document itself, each parse counting its own depth and reporting the
   reparsed text's own coordinates, bounded by that text's length — itself
-  never more than the document's. Nested 128 deep is `recursion limit
-  exceeded at line 1 column 128` (127 parses), and valid JSON `1e999` is
-  `number out of range`; an inner document carrying a
+  never more than the document's. Nested 128 levels deep is `recursion
+  limit exceeded at line 1 column …`, the column being where the 128th
+  level opens — 128 for nested arrays, 636 for nested `{"x":…}` objects
+  (127 levels parse) — and a number that overflows f64, `1e999`, is
+  `number out of range` unless `arbitrary_precision` is on, when it
+  parses; an inner document carrying a
   private key behaves as the outer one, and its type error is raised before
   trailing garbage is reached — a string holding
   `{"…RawValue":42} x` gives ``invalid type: integer `42`, …`` although it
@@ -327,7 +330,8 @@ Do not reason about *when* a value comes through unchanged: identity is
   serde_json (1.0.154) counts the line and the column in bytes of the
   input, `line − 1 + column ≤ input length`: a 9-digit line leaves the
   other at most one. Eight and eight is attainable — and is built in the
-  test, as is the float shape's 108. The 105-byte sample of round 7 (the
+  test, as is the float shape's: 68 fixed bytes + a literal of at most 24
+  + the same 16 = 108. The 105-byte sample of round 7 (the
   same integer after 100,000 bytes of leading whitespace, at column
   100,052) is pinned beside it. (Round 7, P3: this said 101. Round 8, P2:
   116 and 110.)

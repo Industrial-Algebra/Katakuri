@@ -792,6 +792,15 @@ mod tests {
     /// message must survive WHOLE — excerpting it produced
     /// `…parsing a string a... (81 bytes)`, doubling serde's notation and
     /// cutting away `at line 1 column 3`, the only actionable part.
+    ///
+    /// What is true instead (measured, PR #25 round 10): into a `Value`,
+    /// a 100 KB unknown key leaves no trace at all — serde's message is 36
+    /// bytes, ``expected `:` at line 1 column 100004``; a control character
+    /// is echoed in serde's own escape notation (the 81 bytes here); and the
+    /// only other echoes are the bounded private-key ones enumerated on
+    /// `parser_message` in `src/error.rs`. Size is therefore not what tells
+    /// the two paths apart — the `HeaderParse` variant is — and the test
+    /// below the optimizer entry point checks both.
     #[test]
     fn issue23_header_parse_detail_keeps_the_parser_message_whole() {
         let header: &[u8] = &[0x22, 0x01, 0x22];

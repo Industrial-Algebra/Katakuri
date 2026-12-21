@@ -1649,10 +1649,15 @@ fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
     // typed-target path (`deny_unknown_fields`) DOES echo input (a 100,054
     // byte error for a 100 KB key), and because `HeaderParse.detail` is
     // bounded at the producer that error still renders within 256 bytes — so
-    // this test stays green on a typed struct too. It sees the final size
-    // and nothing else: with that bound bypassed as well, the same error is
-    // a 100,080-byte `Display`, and this test turns red. (PR #25 round 9,
-    // P2: this said a move to a typed struct is what would turn it red.)
+    // this test stays green on a typed struct too. It checks two things —
+    // that the passthrough carries a `HeaderParse` error, and that its
+    // final rendering is within the cap — and cannot see the parse target.
+    // With that bound bypassed as well, the same error is a 100,080-byte
+    // `Display`, and the size check is what turns red; a different variant
+    // carrying the same bounded detail (`__metadata__ invalid: …`, 58 bytes
+    // where the control's is 62) turns it red on the variant check. (PR #25
+    // round 9, P2: this said a move to a typed struct is what would turn it
+    // red; round 10, P2: that it sees "the final size and nothing else".)
     let spec = spec(2, &[3], "relu");
     let garbage = "g".repeat(100_000);
     let header_bytes = format!("{{\"{garbage}\"}}").into_bytes();
@@ -1792,12 +1797,15 @@ fn r1_valid_digests_and_absent_render_unchanged_in_a_mismatch() {
 #[test]
 fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // The path is the CALLER's, not the file's — still untrusted text as far
-    // as the diagnostic is concerned (a 100 KB path is legal on Linux up to
-    // PATH_MAX per component only; the total is unbounded in userspace).
+    // as the diagnostic is concerned. No filesystem takes a 100 KB path
+    // (Linux caps the whole path at PATH_MAX, 4096, and each component at
+    // NAME_MAX, 255), so this one is refused by the OS before the crate
+    // reads a byte — which is the `CheckpointIo` case. (Round 10, P2: this
+    // said a 100 KB path is legal, with PATH_MAX for a per-component limit.)
     let spec = spec(2, &[3], "relu");
     let dir = temp_dir("r1-path");
     let path = dir.join("p".repeat(100_000));
-    // Nonexistent path → CheckpointIo (open fails) under either policy.
+    // A path the OS refuses → CheckpointIo (the open fails) under either policy.
     let io = load_optimizer_state(&path, &permissive_policy(), &spec)
         .expect_err("nonexistent path must fail");
     assert!(matches!(
@@ -1817,23 +1825,38 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // green. (PR #25 round 9, P2: this said the oversized directory covered
     // that producer.)
     //
-    // A path COMPONENT is capped by the OS (NAME_MAX = 255 on Linux), so a
-    // long directory path is built from many short components (`./././…`).
-    // The TOTAL is capped too (PATH_MAX = 4096): 1,200 of them on top of
-    // the temporary directory make about 2.5 KB — above the cap, and under
-    // PATH_MAX. The same construction at 100 KB fails `symlink_metadata`
-    // with ENAMETOOLONG — an I/O error on the path, the case the nonexistent
-    // path above already covers — so a 100 KB directory path cannot be had
-    // on Linux.
+    // The path is sized against the budget this run actually has. Each
+    // COMPONENT is capped by the OS (NAME_MAX = 255 on Linux), so a long
+    // directory path is built from short ones (`./././…`, two bytes each);
+    // the TOTAL is capped too (PATH_MAX = 4096), and the temporary
+    // directory itself uses part of it — a 1,836-byte TMPDIR is legal, and
+    // already over the cap. So: just enough `.` components to be over the
+    // cap, and no more. If even that is refused (`ENAMETOOLONG`: a platform
+    // whose path limit leaves no room above the cap), the directory case
+    // cannot be built there; it is skipped, and says so. (PR #25 round 10,
+    // P2: a fixed 1,200 components assumed a short temporary root.)
     let policy = strict_policy();
     let mut long_dir = dir.clone();
-    for _ in 0..1_200 {
+    let components = 1025usize.saturating_sub(dir.as_os_str().len()) / 2 + 1;
+    for _ in 0..components {
         long_dir = long_dir.join(".");
     }
     assert!(
         long_dir.to_string_lossy().len() > 1024,
         "path must exceed the cap"
     );
+    if let Err(e) = std::fs::symlink_metadata(&long_dir) {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::InvalidFilename,
+            "the directory exists; only its length can be refused: {e}"
+        );
+        eprintln!(
+            "skipping the oversized-directory case: this platform's path limit \
+             leaves no room above the cap ({e})"
+        );
+        return;
+    }
     let nrf_src = long_dir.clone();
     let nrf = load_optimizer_state(&nrf_src, &policy, &spec).expect_err("long dir must fail");
     assert!(matches!(
