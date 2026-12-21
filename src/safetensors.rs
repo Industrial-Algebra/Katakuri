@@ -258,9 +258,10 @@ impl<'a> SafeTensors<'a> {
                 // keys (under `arbitrary_precision` / `raw_value`) — bounded by
                 // serde's own formatting. Kept WHOLE (the position is the actionable
                 // part), with a control-character escape and a RENDERED-size
-                // cap as a last-resort backstop. PR #25 round 3:
-                // excerpting it here doubled serde's `\u0000` notation and cut
-                // away `at line 1 column 3`.
+                // cap as a last-resort backstop. PR #25 round 3: excerpting it
+                // here doubled the backslashes of serde's fixed `\u0000-\u001F`
+                // phrase and cut away `at line 1 column 2` — for the three
+                // bytes `22 01 22`.
                 detail: parser_message(&e.to_string()),
             }
         })?;
@@ -793,11 +794,14 @@ mod tests {
     /// `…parsing a string a... (81 bytes)`, doubling serde's notation and
     /// cutting away `at line 1 column 3`, the only actionable part.
     ///
-    /// What is true instead (measured, PR #25 round 10): into a `Value`,
-    /// a 100 KB unknown key leaves no trace at all — serde's message is 36
-    /// bytes, ``expected `:` at line 1 column 100004``; a control character
-    /// is echoed in serde's own escape notation (the 81 bytes here); and the
-    /// only other echoes are the bounded private-key ones enumerated on
+    /// What is true instead (measured, PR #25 rounds 10 and 11): into a
+    /// `Value`, a 100 KB unknown key leaves no trace at all — serde's
+    /// message is 36 bytes, ``expected `:` at line 1 column 100004``; a
+    /// control character is NOT echoed — the 81 bytes here are a fixed
+    /// phrase, ``control character (\u0000-\u001F) found while parsing a
+    /// string at line 1 column 2``, identical for all 32 control
+    /// characters but LF (which moves the position to line 2, column 0);
+    /// and the only other echoes are the bounded private-key ones on
     /// `parser_message` in `src/error.rs`. Size is therefore not what tells
     /// the two paths apart — the `HeaderParse` variant is — and the test
     /// below the optimizer entry point checks both.

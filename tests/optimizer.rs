@@ -1647,8 +1647,8 @@ fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
     // control is GREEN on the baseline and is a GUARD, not a RED test. It is
     // a guard on the FINAL SIZE, not a detector of the parse target: the
     // typed-target path (`deny_unknown_fields`) DOES echo input (a 100,054
-    // byte error for a 100 KB key), and because `HeaderParse.detail` is
-    // bounded at the producer that error still renders within 256 bytes — so
+    // byte error for a 100 KB key); the producer bounds its `detail` to 256
+    // bytes, so the whole `Display` is 282, a 26-byte prefix included — and
     // this test stays green on a typed struct too. It checks two things —
     // that the passthrough carries a `HeaderParse` error, and that its
     // final rendering is within the cap — and cannot see the parse target.
@@ -1830,30 +1830,45 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // directory path is built from short ones (`./././…`, two bytes each);
     // the TOTAL is capped too (PATH_MAX = 4096), and the temporary
     // directory itself uses part of it — a 1,836-byte TMPDIR is legal, and
-    // already over the cap. So: just enough `.` components to be over the
-    // cap, and no more. If even that is refused (`ENAMETOOLONG`: a platform
-    // whose path limit leaves no room above the cap), the directory case
-    // cannot be built there; it is skipped, and says so. (PR #25 round 10,
-    // P2: a fixed 1,200 components assumed a short temporary root.)
+    // already over the cap. So the path is the SMALLEST one over the cap
+    // that still names this directory: no such component at all when the
+    // directory is over it already, else just enough of them. If even that
+    // is refused, the directory case cannot be built there; it is skipped,
+    // and says so. (PR #25 round 10, P2: a fixed 1,200 components assumed a
+    // short temporary root. Round 11, P2: "just enough" was one component
+    // more than needed, and on a 4,052-byte TMPDIR — whose own directory,
+    // 4,094 bytes, was usable — it skipped.)
     let policy = strict_policy();
     let mut long_dir = dir.clone();
-    let components = 1025usize.saturating_sub(dir.as_os_str().len()) / 2 + 1;
+    let components = 1025usize.saturating_sub(dir.as_os_str().len()).div_ceil(2);
     for _ in 0..components {
         long_dir = long_dir.join(".");
     }
     assert!(
-        long_dir.to_string_lossy().len() > 1024,
+        long_dir.as_os_str().len() > 1024,
         "path must exceed the cap"
     );
-    if let Err(e) = std::fs::symlink_metadata(&long_dir) {
+    if let Err(refused) = std::fs::symlink_metadata(&long_dir) {
+        // Refused for its LENGTH, and for nothing else. Established without
+        // `io::ErrorKind::InvalidFilename`, which is newer than this crate's
+        // MSRV (PR #25 round 11, P2), and without an errno constant: the same
+        // call on this directory with a last component that no filesystem
+        // accepts is refused with the same OS error, while the directory
+        // itself still resolves.
+        assert!(
+            std::fs::symlink_metadata(&dir).is_ok(),
+            "the directory exists; only the length of a longer spelling of it can be refused"
+        );
+        let probe = std::fs::symlink_metadata(dir.join("n".repeat(300)))
+            .expect_err("a 300-byte component is refused");
         assert_eq!(
-            e.kind(),
-            std::io::ErrorKind::InvalidFilename,
-            "the directory exists; only its length can be refused: {e}"
+            refused.raw_os_error(),
+            probe.raw_os_error(),
+            "refused as too long, not for another reason: {refused}"
         );
         eprintln!(
             "skipping the oversized-directory case: this platform's path limit \
-             leaves no room above the cap ({e})"
+             leaves no room above the cap ({refused})"
         );
         return;
     }

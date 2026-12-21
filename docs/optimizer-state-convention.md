@@ -267,8 +267,10 @@ Do not reason about *when* a value comes through unchanged: identity is
   byte are 100,000 bytes.)
 - **Parser messages are not excerpts.** serde's syntax errors are a fixed
   phrase plus a line and column, and are kept whole, because the position is
-  the only actionable part. (PR #25 round 3: excerpting one doubled serde's
-  own `\u0000` notation and cut away `at line 1 column 3`.) These parsers
+  the only actionable part. (PR #25 round 3: excerpting one doubled the
+  backslashes of serde's fixed `\u0000-\u001F` phrase — the same for every
+  control character, an escape of none — and cut away `at line 1 column 2`.)
+  These parsers
   read into an untyped `serde_json::Value`; for such a target, input is
   echoed in exactly one kind of place: a document carrying one of serde's
   private keys, which have a meaning only under a feature this crate does
@@ -303,9 +305,12 @@ Do not reason about *when* a value comes through unchanged: identity is
   document itself, each parse counting its own depth and reporting the
   reparsed text's own coordinates, bounded by that text's length — itself
   never more than the document's. Nested 128 levels deep is `recursion
-  limit exceeded at line 1 column …`, the column being where the 128th
-  level opens — 128 for nested arrays, 636 for nested `{"x":…}` objects
-  (127 levels parse) — and a number that overflows f64, `1e999`, is
+  limit exceeded at line L column C`, the position being that of the
+  128th opening delimiter in the reparsed text — for the compact,
+  unpadded fixtures of the test, line 1, column 128 for nested arrays and
+  636 for nested `{"x":…}` objects (127 levels parse); whatever precedes
+  the first delimiter moves it (one leading space: 129 and 637; a
+  newline: line 2) — and a number that overflows f64, `1e999`, is
   `number out of range` unless `arbitrary_precision` is on, when it
   parses; an inner document carrying a
   private key behaves as the outer one, and its type error is raised before
