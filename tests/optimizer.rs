@@ -1649,9 +1649,10 @@ fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
     // typed-target path (`deny_unknown_fields`) DOES echo input (a 100,054
     // byte error for a 100 KB key), and because `HeaderParse.detail` is
     // bounded at the producer that error still renders within 256 bytes — so
-    // this test stays green on a typed struct too. It turns red only when
-    // that bound is bypassed as well, which is all it can see. (PR #25 round
-    // 9, P2: this said a move to a typed struct is what would turn it red.)
+    // this test stays green on a typed struct too. It sees the final size
+    // and nothing else: with that bound bypassed as well, the same error is
+    // a 100,080-byte `Display`, and this test turns red. (PR #25 round 9,
+    // P2: this said a move to a typed struct is what would turn it red.)
     let spec = spec(2, &[3], "relu");
     let garbage = "g".repeat(100_000);
     let header_bytes = format!("{{\"{garbage}\"}}").into_bytes();
@@ -1821,8 +1822,9 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // The TOTAL is capped too (PATH_MAX = 4096): 1,200 of them on top of
     // the temporary directory make about 2.5 KB — above the cap, and under
     // PATH_MAX. The same construction at 100 KB fails `symlink_metadata`
-    // with ENAMETOOLONG before any policy check runs, so a 100 KB DIRECTORY
-    // cannot be had.
+    // with ENAMETOOLONG — an I/O error on the path, the case the nonexistent
+    // path above already covers — so a 100 KB directory path cannot be had
+    // on Linux.
     let policy = strict_policy();
     let mut long_dir = dir.clone();
     for _ in 0..1_200 {
