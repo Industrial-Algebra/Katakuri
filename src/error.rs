@@ -121,8 +121,11 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// `<f>`…`` (or an integer or boolean). Each echo is ONE scalar literal,
 /// bounded by serde's own formatting rather than by the input: an integer
 /// within u64/i64 (at most 20 digits), a boolean, or an f64 in shortest form
-/// (23 bytes in the longest sample). A string value under either key is not
-/// echoed.
+/// (23 bytes in the longest sample). A string value is never echoed as a string. Under `arbitrary_precision`
+/// the `Number` key's string is parsed as a number; under `raw_value` the
+/// `RawValue` key's string is reparsed as JSON — text that is not JSON is a
+/// fixed phrase, and an inner document carrying the other key behaves as the
+/// outer one, so an inner scalar may be echoed, as a bounded literal.
 ///
 /// The sampled battery — 37 malformed documents, asserted invalid through
 /// both entry points in every feature configuration, plus both private keys
@@ -616,10 +619,12 @@ mod bounded_excerpt_size_tests {
     use super::*;
 
     /// PR #25 round 5, P2: the documented figure was "82 bytes, or 402 for
-    /// control characters". Only unescaped ASCII gives 82; an apostrophe
-    /// needs a two-byte escape, and a control character costs two, five or
-    /// six. Pin the rendered size of a truncated excerpt per class of kept
-    /// byte, so the docs cannot drift from the renderer again.
+    /// control characters". Only a kept byte that needs no escape gives 82 —
+    /// ASCII, or printable multi-byte text, which fills the 64 bytes with
+    /// fewer characters; an apostrophe needs a two-byte escape, and a control
+    /// character costs two, five or six. Pin the rendered size of a truncated
+    /// excerpt per class of kept byte, so the docs cannot drift from the
+    /// renderer again. (Round 6, P2: the stamp assertion was 64-bit-only.)
     #[test]
     fn r5_rendered_size_of_a_truncated_excerpt_by_class_of_kept_byte() {
         const N: usize = 100_000;
@@ -627,8 +632,12 @@ mod bounded_excerpt_size_tests {
         assert_eq!(
             bounded_excerpt(&"x".repeat(N)).len(),
             64 + STAMP,
-            "unescaped ASCII"
+            "ASCII: needs no escape"
         );
+        // Printable multi-byte text needs no escape either: 50,000 two-byte
+        // and 25,000 four-byte characters each fill the 64 bytes exactly.
+        assert_eq!(bounded_excerpt(&"é".repeat(N / 2)).len(), 64 + STAMP);
+        assert_eq!(bounded_excerpt(&"😸".repeat(N / 4)).len(), 64 + STAMP);
         assert_eq!(
             bounded_excerpt(&'\''.to_string().repeat(N)).len(),
             64 * 2 + STAMP,
@@ -658,9 +667,13 @@ mod bounded_excerpt_size_tests {
             let out = bounded_excerpt(&text);
             assert!(out.len() <= 64 * 6 + STAMP, "{} bytes", out.len());
         }
-        // The stamp grows with the length's digits: 13 to 32 bytes for a usize.
+        // The stamp is 12 bytes plus the digits of the length: 13 for a
+        // one-digit length, and for the widest length a `usize` can hold 32 on
+        // a 64-bit target (20 digits) or 22 on a 32-bit one (10 digits).
         assert_eq!(format!("... ({} bytes)", 0usize).len(), 13);
-        assert_eq!(format!("... ({} bytes)", usize::MAX).len(), 32);
+        let widest = format!("... ({} bytes)", usize::MAX).len();
+        assert_eq!(widest, 12 + format!("{}", usize::MAX).len());
+        assert_eq!(widest, if usize::BITS == 64 { 32 } else { 22 });
     }
 }
 
@@ -802,7 +815,7 @@ mod parser_message_tests {
     ///
     /// Two kinds of sample:
     ///
-    /// - 36 malformed documents that are invalid under EVERY serde_json
+    /// - 37 malformed documents that are invalid under EVERY serde_json
     ///   feature configuration (round 4: the first battery included
     ///   out-of-range numbers, which `arbitrary_precision` accepts);
     /// - the two private keys to which serde_json gives a meaning only under a
@@ -815,8 +828,14 @@ mod parser_message_tests {
     /// only under `arbitrary_precision`" — but `RawValue` echoes floats and
     /// `Number` echoes booleans too — and printed `bad.len() + 1` as the
     /// count whatever was recorded, with a maximum taken over one more.)
-    /// Under the default features the private-key documents are plain
-    /// objects and contribute nothing.
+    ///
+    /// Under the default features a private-key document is a plain object —
+    /// unless its value text is itself invalid JSON (a raw newline), which
+    /// fails with a fixed syntax phrase. How many documents fail, and how
+    /// many echo a literal, is a function of which keys are active; both
+    /// numbers are asserted EXACTLY per configuration. (Round 6, P2: the
+    /// battery accepted any short literal and silently skipped successful
+    /// parses, so it pinned nothing about echoes.)
     #[test]
     fn serde_messages_do_not_trip_the_backstop_sampled() {
         /// No sampled message comes near the cap: this is half of it.
@@ -894,10 +913,11 @@ mod parser_message_tests {
         .iter()
         .map(|s| (*s).to_string())
         .collect::<Vec<_>>();
-        // A STRING value under a private key is not echoed: under `raw_value`
-        // it is the fixed `expected value at line 1 column 1`, under
-        // `arbitrary_precision` the fixed `invalid number at line 1 column 1`.
-        // Pinned here because a `visit_str` echo would be input-length-controlled.
+        // String values under the private keys: never echoed as strings (the
+        // one path that would be input-length-controlled). Their exact
+        // outcomes per active key are asserted in
+        // `r6_string_values_under_private_keys_are_never_echoed_as_strings`;
+        // here they only add their fixed-phrase failures to the counts.
         scalars.push(format!("\"{}\"", "a".repeat(100_000)));
         scalars.push("\"q\\\"q\\u0001\"".to_string());
         let tagged: Vec<String> = [
@@ -992,6 +1012,21 @@ mod parser_message_tests {
         );
         assert_eq!(stats.recorded, stats.malformed + stats.tagged);
         assert!(stats.longest <= SAMPLED_MAX);
+        // Which keys are active decides how many documents fail and how many
+        // echo a literal. Detected by sentinels, then asserted exactly: a new
+        // echo path — or a lost one — cannot pass silently.
+        let active = active_keys();
+        let (records, echoes) = match (active.number, active.raw_value) {
+            (false, false) => (78, 0),
+            (true, false) => (116, 10),
+            (false, true) => (116, 28),
+            (true, true) => (154, 20),
+        };
+        assert_eq!(
+            (stats.recorded, stats.echoed),
+            (records, echoes),
+            "keys active: {active:?}"
+        );
         let Stats {
             recorded,
             malformed,
@@ -1005,5 +1040,152 @@ mod parser_message_tests {
              {tagged} from private-key documents ({echoed} echoing a literal, longest literal {longest_literal} bytes); \
              longest {longest} bytes (cap {cap})"
         );
+    }
+
+    /// Which private keys serde_json currently gives a meaning to. That
+    /// depends on the features a build unifies in, which this crate does not
+    /// enable; a non-string scalar under a key is an error only when the key
+    /// is active.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    struct ActiveKeys {
+        number: bool,
+        raw_value: bool,
+    }
+
+    fn active_keys() -> ActiveKeys {
+        ActiveKeys {
+            number: serde_json::from_str::<serde_json::Value>(
+                r#"{"$serde_json::private::Number":true}"#,
+            )
+            .is_err(),
+            raw_value: serde_json::from_str::<serde_json::Value>(
+                r#"{"$serde_json::private::RawValue":0.125}"#,
+            )
+            .is_err(),
+        }
+    }
+
+    /// PR #25 round 6, P2: the round-5 battery said a string value under a
+    /// private key "is not echoed" but pinned nothing — a simulated string
+    /// echo left it green. A string is never echoed AS A STRING; what happens
+    /// instead is fixed, and every fixture below has an asserted outcome for
+    /// each active key, through both entry points:
+    ///
+    /// - `Number` (under `arbitrary_precision`): the string is parsed as a
+    ///   number. A non-number is `invalid number`, an empty one `EOF`.
+    /// - `RawValue` (under `raw_value`): the string is REPARSED as JSON. Text
+    ///   that is not JSON is `expected value` or `EOF`; JSON text is accepted;
+    ///   and an inner document carrying the OTHER private key behaves as if
+    ///   it were the outer one — so an inner scalar may be echoed, as a
+    ///   bounded literal, never as the string that contained it.
+    #[test]
+    fn r6_string_values_under_private_keys_are_never_echoed_as_strings() {
+        const NUMBER: &str = "$serde_json::private::Number";
+        const RAW: &str = "$serde_json::private::RawValue";
+        #[derive(Debug)]
+        enum When {
+            /// The document parses.
+            Parses,
+            /// It fails with exactly this message.
+            Fails(&'static str),
+            /// It parses unless the `Number` key is active too; then it fails
+            /// with `invalid type: boolean `<literal>`, …` (an inner echo).
+            FailsIfNumber(&'static str),
+        }
+        let long = "a".repeat(100_000);
+        // a string whose text is itself a document carrying the OTHER private key
+        let inner = r#""{\"$serde_json::private::Number\":true}""#;
+        let cases: [(&str, String, When); 15] = [
+            (
+                NUMBER,
+                "\"abc\"".into(),
+                When::Fails("invalid number at line 1 column 1"),
+            ),
+            (
+                NUMBER,
+                format!("\"{long}\""),
+                When::Fails("invalid number at line 1 column 1"),
+            ),
+            (
+                NUMBER,
+                "\"\"".into(),
+                When::Fails("EOF while parsing a value at line 1 column 0"),
+            ),
+            (NUMBER, "\"1.5\"".into(), When::Parses),
+            (NUMBER, "\"1e999\"".into(), When::Parses),
+            (
+                NUMBER,
+                "\"123456789012345678901234567890\"".into(),
+                When::Parses,
+            ),
+            (
+                RAW,
+                format!("\"{long}\""),
+                When::Fails("expected value at line 1 column 1"),
+            ),
+            (
+                RAW,
+                "\"q\\\"q\\u0001\"".into(),
+                When::Fails("expected value at line 1 column 1"),
+            ),
+            (
+                RAW,
+                "\"\"".into(),
+                When::Fails("EOF while parsing a value at line 1 column 0"),
+            ),
+            (RAW, "\"true\"".into(), When::Parses),
+            (RAW, "\"123456789\"".into(), When::Parses),
+            (RAW, "\"1.5\"".into(), When::Parses),
+            (RAW, "\"{\\\"a\\\":1}\"".into(), When::Parses),
+            (RAW, "\"[1,2]\"".into(), When::Parses),
+            (RAW, inner.into(), When::FailsIfNumber("true")),
+        ];
+        let active = active_keys();
+        for (key, value, expected) in &cases {
+            let key_active = if *key == NUMBER {
+                active.number
+            } else {
+                active.raw_value
+            };
+            let doc = format!("{{\"{key}\":{value}}}");
+            for raw in [
+                serde_json::from_slice::<serde_json::Value>(doc.as_bytes())
+                    .err()
+                    .map(|e| e.to_string()),
+                serde_json::from_str::<serde_json::Value>(&doc)
+                    .err()
+                    .map(|e| e.to_string()),
+            ] {
+                let label = format!("{key} : {value:.40}");
+                let Some(raw) = raw else {
+                    match expected {
+                        When::Parses => {}
+                        When::Fails(_) => assert!(
+                            !key_active,
+                            "{label}: parsed, but an error was expected (keys active: {active:?})"
+                        ),
+                        When::FailsIfNumber(_) => assert!(
+                            !key_active || !active.number,
+                            "{label}: parsed, but an inner echo was expected (keys active: {active:?})"
+                        ),
+                    }
+                    continue;
+                };
+                let want = match expected {
+                    When::Parses => panic!("{label}: parsed fine was expected, got {raw}"),
+                    When::Fails(message) => message.to_string(),
+                    When::FailsIfNumber(literal) if active.number => format!(
+                        "invalid type: boolean `{literal}`, expected string containing a number at line 1 column 36"
+                    ),
+                    When::FailsIfNumber(_) => panic!("{label}: expected a parse, got {raw}"),
+                };
+                assert!(key_active, "{label}: the key is inactive, yet: {raw}");
+                assert_eq!(raw, want, "{label}");
+                // The string itself is never echoed: neither its bulk nor its marks.
+                assert!(!raw.contains("aaaaaaaaaaaa"), "{label}: {raw:.120}");
+                assert!(!raw.contains("q\\\"q"), "{label}: {raw:.120}");
+                assert_eq!(&parser_message(&raw), &raw);
+            }
+        }
     }
 }

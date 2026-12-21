@@ -248,7 +248,8 @@ Do not reason about *when* a value comes through unchanged: identity is
 - **An excerpt cannot identify which oversized value it came from.** Two
   different 100 KB declared hashes that share their first 64 bytes render
   to the *same* `expected` field. Its size depends on what those 64 kept
-  bytes are: 82 when they are unescaped ASCII; 146 when each is an
+  bytes are: 82 when none needs an escape — ASCII, or printable multi-byte
+  text such as `é` (50,000 of them fill the 64 bytes); 146 when each is an
   apostrophe (`'` → `\'`) or NUL (`\0`); 338 for U+0001 (`\u{1}`, five
   bytes); 402 for U+001F (`\u{1f}`, six bytes). In general a truncated
   excerpt is at most `64 × 6` bytes of escapes plus its length stamp
@@ -266,7 +267,12 @@ Do not reason about *when* a value comes through unchanged: identity is
   integer or a boolean). Each echo is ONE scalar literal, bounded by serde's
   own formatting rather than by the input: an integer within u64/i64 (at
   most 20 digits), a boolean, or an f64 in shortest form (23 bytes in the
-  longest sample). A string value under either key is not echoed. The
+  longest sample). A string value is never echoed as a string: under
+  `arbitrary_precision` the `Number` key's string is parsed as a number, and
+  under `raw_value` the `RawValue` key's string is reparsed as JSON (text
+  that is not JSON is a fixed phrase; an inner document carrying the other
+  key behaves as the outer one, so an inner scalar may be echoed — as a
+  bounded literal). The
   sampled battery — 37 malformed documents (asserted invalid in every
   feature configuration) plus both keys with twenty values each, through
   both entry points, under four feature configurations — has 101 bytes as

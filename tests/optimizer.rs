@@ -1639,8 +1639,9 @@ fn issue23_overlapping_tensor_names_are_bounded_through_the_passthrough() {
 #[test]
 fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
     // S1 `HeaderParse { detail }` carries serde_json's error text. On the
-    // `Value` parse path that text does NOT echo the input (probed: 39–62
-    // bytes for any header size) — so this control is GREEN on the baseline
+    // `Value` parse path that text echoes the input only through serde's
+    // private keys, as one bounded scalar literal (probed: 33–101 bytes for
+    // any header size) — so this control is GREEN on the baseline
     // and is a GUARD, not a RED test. It exists because the typed-target
     // path (`deny_unknown_fields`) DOES echo input (1,000,055 bytes for a
     // 1 MB key): if the header ever moves to a typed struct, this test is

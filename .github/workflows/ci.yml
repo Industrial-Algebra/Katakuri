@@ -121,7 +121,8 @@ jobs:
       - run: cargo check --target wasm32-unknown-unknown --features hub
       # Test targets must type-check here too: a Unix-only witness once broke
       # this (PR #25 round 5) and no other job compiles tests for a non-host
-      # target. `hub` is a superset of `digest`, so this covers every test
-      # target gated on std, digest or hub; only `verify`-gated ones are left
-      # to the host jobs (its dependencies do not build for this target).
-      - run: cargo check --tests --target wasm32-unknown-unknown --features hub
+      # target. Every feature but one builds for this target, so check
+      # everything a test target can be gated on: std, digest, hub and verify.
+      # `hub-net` is the host-only exclusion — ureq -> rustls -> ring ->
+      # getrandom does not support wasm32-unknown-unknown.
+      - run: cargo check --tests --target wasm32-unknown-unknown --features hub,verify

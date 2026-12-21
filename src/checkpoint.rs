@@ -356,13 +356,15 @@ pub(crate) fn read_checkpoint(path: &Path, policy: &TrustPolicy) -> Result<Vec<u
 ///   invalid-UTF-8 path is never `to_string_lossy`-decoded whole (a 100 KB
 ///   such path allocated 400 KB and misreported its length — round 2, P1).
 ///   Only the kept tail is decoded, lossily, at the end.
-/// - **Start aligned only across a real character.** If the cut falls inside
-///   a well-formed multi-byte sequence, the kept tail starts at that
-///   sequence's lead byte (at most 3 bytes further back, so the kept tail is
-///   at most `CAP + 3` bytes). A stray continuation byte — one that follows a
-///   complete character, or exceeds the length its lead byte declares — is
-///   not a character: the cut stays where it is, so the valid character
-///   before it is neither split nor silently included.
+/// - **Start aligned by declared width — never by validation.** If the cut
+///   falls on a continuation byte, the kept tail starts at the lead byte
+///   that DECLARES it, when one lies at most 3 bytes back (so the kept tail
+///   is at most `CAP + 3` bytes); whether that sequence is valid UTF-8 is
+///   not checked — a truncated one (`E0 80` just before ASCII) is kept
+///   together and decodes to replacement characters. A stray continuation
+///   byte — one that follows a complete character, or exceeds the length its
+///   lead byte declares — is not a character: the cut stays where it is, so
+///   the valid character before it is neither split nor silently included.
 /// - **Original length.** The stamp reports the path's ORIGINAL byte length,
 ///   not the decoded character count.
 ///
@@ -379,8 +381,9 @@ fn path_excerpt(path: &Path) -> String {
         return kept.chars().flat_map(char::escape_debug).collect();
     }
     // Long path: keep the LAST `CAP` bytes, and align the START to the lead
-    // byte of a well-formed character straddling the cut — and to nothing
-    // else. Nothing here requires the tail to validate: whatever is invalid
+    // byte that declares the byte at the cut — by prefix class, not by
+    // validating the sequence — and to nothing else. Nothing here requires
+    // the tail to validate: whatever is invalid
     // inside it decodes lossily below — on ≤ `CAP + 3` bytes — so the
     // allocation is bounded by the cap, never by the path. (PR #25 round 3,
     // P3: the first version required the whole suffix to validate, so one
@@ -397,15 +400,16 @@ fn path_excerpt(path: &Path) -> String {
     out
 }
 
-/// If `at` is a continuation byte that belongs to a UTF-8 sequence whose lead
-/// byte lies at most three positions before it, return that lead byte's index.
+/// If `at` is a continuation byte that a lead byte at most three positions
+/// before it DECLARES as part of its sequence, return that lead byte's index.
 ///
 /// `None` when `at` is itself a lead byte, or is a stray continuation byte —
 /// one that follows a complete character, that exceeds the length its lead
 /// byte declares, or that sits in a run of continuation bytes longer than any
 /// sequence. At most three bytes before `at` are examined, so the work is
-/// bounded whatever the path contains. Lead ranges are by prefix class only
-/// (WTF-8 surrogate sequences on Windows align like any 3-byte sequence).
+/// bounded whatever the path contains. The rule is by prefix class only: the
+/// sequence is not validated (WTF-8 surrogate sequences on Windows align
+/// like any 3-byte sequence, and a truncated sequence aligns to its lead).
 fn lead_spanning(bytes: &[u8], at: usize) -> Option<usize> {
     if at == 0 || bytes[at] & 0xC0 != 0x80 {
         return None;
@@ -550,12 +554,19 @@ const LAYOUT_DISPLAY_PREFIX_BYTES: usize = 24;
 /// digits of `N`. On a 32-bit target every possible `N` fits (`usize::MAX`
 /// has ten digits: 56 bytes); on a 64-bit target every `N < 10^14` fits (60
 /// bytes). (PR #25 round 5, P3: this said "up to 20 digits", which renders
-/// 66.) No constructible input
-/// approaches the limit: `N` counts divergences, and each is either an
-/// unexpected tensor — at most 1,941,807 fit in a header of S1's 100 MB cap,
-/// an entry being at least 53 bytes — or one per spec tensor, each a 4-byte
-/// `MlpLayerSpec`, so `10^14` of them is 400 TB of spec. A debug assertion
-/// at the render site checks the clause against this reserve.
+/// 66.) No constructible input approaches the limit. `N` counts divergences:
+///
+/// - unexpected tensors — at most one per header entry, and an entry is at
+///   least 49 bytes (`"":{"dtype":"U8","shape":[],"data_offsets":[0,1]}`), so
+///   at most 2,040,816 fit in a header under S1's 100 MB cap;
+/// - expected tensors — at most two per tensor (dtype and shape). A parsed
+///   spec has at most 8 hidden layers plus the head: 18 tensors, 36
+///   divergences. A hand-built `MlpSpec` may hold more layers, each a 4-byte
+///   `MlpLayerSpec` contributing at most two divergences, so `10^13`
+///   divergences would take 20 TB of spec.
+///
+/// `N` therefore stays far below `10^14`. A debug assertion at the render
+/// site checks the clause against this reserve.
 const LAYOUT_REMAINDER_RESERVE_BYTES: usize = 60;
 
 /// Check the tensor set against [`MlpSpec::expected_tensors`], collecting
@@ -904,8 +915,9 @@ mod path_excerpt_tests_r2 {
     }
 
     /// PR #25 round 5, P2: alignment must not split a VALID character that
-    /// precedes a stray continuation byte. Align only when a well-formed
-    /// sequence actually spans the cut; otherwise keep the nominal cut.
+    /// precedes a stray continuation byte. Align only when a lead byte's
+    /// DECLARED sequence reaches the cut; otherwise keep the nominal cut.
+    /// (Round 6, P3: this said "well-formed"; the rule validates nothing.)
     ///
     /// Each row puts the cut — 64 bytes from the end — on the first byte of
     /// `at_cut`. Expected renderings are hand-derived from that rule.
@@ -934,6 +946,10 @@ mod path_excerpt_tests_r2 {
             ), // a complete character, then two strays
             // the cut is ASCII: a truncated sequence before it is not pulled in
             (&[0xE1, 0x80], b"x", x(64)),
+            // a truncated 3-byte prefix straddling the cut is kept together by its
+            // declared width and decodes to TWO replacement characters — one more
+            // than the nominal cut would give. Not validation: declared width.
+            (&[0xE0], &[0x80], format!("{FFFD}{FFFD}{}", x(63))),
         ];
         for (before, at_cut, kept) in cases {
             let mut raw = b"yyyy".to_vec();
