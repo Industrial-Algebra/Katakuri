@@ -800,7 +800,38 @@ pub enum OptimizerStateError {
     /// compared, so it is malformed metadata rather than a disagreement.
     #[error("optimizer metadata 'ia.spec' is not a valid spec: {detail}")]
     MalformedSpecMetadata {
-        /// The parser's bounded description of the divergence.
+        /// The parser's bounded description of the divergence, passed through
+        /// unchanged: a message naming the field and the problem, any offending
+        /// value inside it already a [`bounded_excerpt`].
         detail: String,
     },
+}
+
+#[cfg(test)]
+mod scan_nonfinite_tests {
+    use super::*;
+
+    /// PR #25 round 4 (author self-audit): `scan_nonfinite` reads the FILE's
+    /// tensor names. Through the loader an unexpected name is rejected earlier
+    /// (`validate_optimizer_state`), which shadows this bound — no loader
+    /// witness can show it, and a reordered check would make it load-bearing.
+    /// Call the function directly, where the name is plainly untrusted.
+    #[test]
+    fn r4_nonfinite_scan_bounds_an_untrusted_tensor_name() {
+        let tensors = [ParsedTensor {
+            name: "n".repeat(100_000),
+            dtype: Dtype::F32,
+            shape: vec![1],
+            data: f32::NAN.to_le_bytes().to_vec(),
+        }];
+        let error = scan_nonfinite(&tensors).expect_err("NaN is rejected");
+        let KatakuriError::NonfiniteTensorValue { tensor, which } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(which, &NonfiniteKind::Nan);
+        assert_eq!(tensor, &format!("{}... (100000 bytes)", "n".repeat(64)));
+        let full = error.to_string();
+        assert!(full.len() <= 1024, "{full}");
+        assert!(!full.contains('\n'), "{full}");
+    }
 }

@@ -1835,6 +1835,40 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // `path_excerpt_*` plus the short-path `symlinks_reject_…`.
 }
 
+/// PR #25 round 4, P1: a path made of stray continuation bytes (invalid
+/// UTF-8, not a character) through BOTH loaders — the optimizer passthrough
+/// and `load_validated`.
+#[test]
+fn r4_stray_continuation_path_is_bounded_through_both_loaders() {
+    use std::os::unix::ffi::OsStrExt;
+    let spec = spec(2, &[3], "relu");
+    for byte in [0x80u8, 0xbf] {
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(&vec![byte; 100_000]));
+        let io = load_optimizer_state(&path, &strict_policy(), &spec)
+            .expect_err("nonexistent path must fail");
+        assert!(
+            matches!(
+                io,
+                OptimizerStateError::Checkpoint(KatakuriError::CheckpointIo { .. })
+            ),
+            "0x{byte:02x}: {io:.200}"
+        );
+        assert_bounded(&io);
+        let direct = katakuri::checkpoint::load_validated(&path, &strict_policy())
+            .expect_err("nonexistent path must fail");
+        assert!(
+            matches!(direct, KatakuriError::CheckpointIo { .. }),
+            "0x{byte:02x}"
+        );
+        let message = direct.to_string();
+        assert!(
+            message.len() <= MAX_DIAGNOSTIC_BYTES,
+            "0x{byte:02x}: {} bytes",
+            message.len()
+        );
+    }
+}
+
 // ── Round 2 review (PR #25): public helper rendered-byte budget ─────
 
 #[test]
@@ -1895,4 +1929,246 @@ fn r2_malformed_spec_stamp_reports_the_original_input_length_not_an_intermediate
         !detail.contains("(165 bytes)"),
         "no intermediate stamp: {detail}"
     );
+}
+
+// ── Rounds 2 + 4: every untrusted channel, through BOTH loaders ──────────
+//
+// For each channel a checkpoint file controls, start from an artifact that is
+// VALID FOR THAT LOADER, corrupt exactly one channel with a 100 KB payload,
+// and assert (a) the variant that must fire and (b) the COMPLETE Display is
+// within the cap and on one line. (PR #25 round 4, P2: the first version fed
+// checkpoint-shaped fixtures to both loaders, so most optimizer calls failed
+// for an unrelated missing `optimizer_state_version`, its "unknown key" did
+// not start with `ia.`, and it asserted no variant.)
+
+/// Re-encode a safetensors file after editing its header in place.
+fn rewrite_header(bytes: &[u8], edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Vec<u8> {
+    let n = header_len(bytes);
+    let mut header: serde_json::Map<String, Value> =
+        serde_json::from_slice(&bytes[8..8 + n]).expect("header");
+    edit(&mut header);
+    let h = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (h.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&h);
+    out.extend_from_slice(&bytes[8 + n..]);
+    out
+}
+
+fn header_len(bytes: &[u8]) -> usize {
+    u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize
+}
+
+fn payload() -> String {
+    "u".repeat(100_000)
+}
+
+fn first_tensor_key(header: &serde_json::Map<String, Value>) -> String {
+    header
+        .keys()
+        .find(|k| k.as_str() != "__metadata__")
+        .expect("a tensor entry")
+        .clone()
+}
+
+fn set_meta(bytes: &[u8], key: &str, value: Value) -> Vec<u8> {
+    rewrite_header(bytes, |h| {
+        h.get_mut("__metadata__")
+            .expect("metadata")
+            .as_object_mut()
+            .expect("string map")
+            .insert(key.to_string(), value);
+    })
+}
+
+fn not_json(bytes: &[u8]) -> Vec<u8> {
+    let mut out = (100_000u64).to_le_bytes().to_vec();
+    out.extend_from_slice(payload().as_bytes());
+    out.extend_from_slice(&bytes[8 + header_len(bytes)..]);
+    out
+}
+fn entry_not_object(bytes: &[u8]) -> Vec<u8> {
+    rewrite_header(bytes, |h| {
+        let k = first_tensor_key(h);
+        h.insert(k, Value::String(payload()));
+    })
+}
+fn tensor_renamed(bytes: &[u8]) -> Vec<u8> {
+    rewrite_header(bytes, |h| {
+        let k = first_tensor_key(h);
+        let entry = h.remove(&k).expect("entry");
+        h.insert(payload(), entry);
+    })
+}
+fn extra_tensor(bytes: &[u8]) -> Vec<u8> {
+    let end = bytes.len() - 8 - header_len(bytes);
+    let mut out = rewrite_header(bytes, |h| {
+        h.insert(
+            payload(),
+            json!({ "dtype": "F32", "shape": [1], "data_offsets": [end, end + 4] }),
+        );
+    });
+    out.extend_from_slice(&0.0_f32.to_le_bytes());
+    out
+}
+
+type Edits = fn(&[u8]) -> Vec<u8>;
+type Ck = Option<fn(&KatakuriError) -> bool>;
+type St = fn(&OptimizerStateError) -> bool;
+
+/// The optimizer loader wraps every S5 failure in `Checkpoint(_)`.
+fn passthrough(e: &OptimizerStateError, f: fn(&KatakuriError) -> bool) -> bool {
+    matches!(e, OptimizerStateError::Checkpoint(k) if f(k))
+}
+const HEADER_PARSE: fn(&KatakuriError) -> bool = |e| matches!(e, KatakuriError::HeaderParse { .. });
+const TENSOR_INFO: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::InvalidTensorInfo { .. });
+const LAYOUT: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::WeightLayoutMismatch { .. });
+const UNKNOWN_IA: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::UnknownIaMetadata { .. });
+const BAD_METADATA: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::InvalidMetadata { .. });
+const SPEC_PARSE: fn(&KatakuriError) -> bool = |e| matches!(e, KatakuriError::MlpSpecParse { .. });
+const SCHEMA_HASH: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::SchemaHashMismatch { .. });
+const MODEL_HASH: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::ModelHashMismatch { .. });
+
+fn assert_one_line_within_cap(text: &str, label: &str) {
+    assert!(
+        text.len() <= MAX_DIAGNOSTIC_BYTES,
+        "{label}: {} bytes:\n{}",
+        text.len(),
+        text.chars().take(400).collect::<String>()
+    );
+    assert!(
+        !text.contains(['\n', '\r']),
+        "{label}: spans lines:\n{}",
+        text.chars().take(400).collect::<String>()
+    );
+}
+
+#[test]
+fn r4_every_untrusted_channel_fires_its_variant_and_is_bounded_through_both_loaders() {
+    let spec = spec(2, &[3], "relu");
+    let policy = strict_policy();
+    // Baselines that are VALID for their loader — asserted, so a table built
+    // on a bad baseline cannot pass vacuously.
+    let ck: &[u8] = include_bytes!("fixtures/tiny-mlp.safetensors");
+    let st = StateBuilder::new(spec.clone()).build();
+    let ck_ok = katakuri::checkpoint::load_validated(&write_temp("r4-base-ck", ck), &policy)
+        .expect("checkpoint baseline validates");
+    drop(ck_ok);
+    load(&st, "r4-base-st", &policy, &spec).expect("optimizer baseline validates");
+
+    // (label, edit, expected from `load_validated` — None = accepted —,
+    //  expected from the optimizer loader)
+    let rows: Vec<(&str, Edits, Ck, St)> = vec![
+        ("header is not JSON", not_json, Some(HEADER_PARSE), |e| {
+            passthrough(e, HEADER_PARSE)
+        }),
+        (
+            "tensor entry is a 100 KB string",
+            entry_not_object,
+            Some(TENSOR_INFO),
+            |e| passthrough(e, TENSOR_INFO),
+        ),
+        (
+            "tensor renamed to the payload",
+            tensor_renamed,
+            Some(LAYOUT),
+            |e| matches!(e, OptimizerStateError::MissingMoment { .. }),
+        ),
+        (
+            "extra tensor named with the payload",
+            extra_tensor,
+            Some(LAYOUT),
+            |e| matches!(e, OptimizerStateError::UnexpectedTensor { .. }),
+        ),
+        (
+            "unknown `ia.*` metadata key",
+            |b| set_meta(b, &format!("ia.{}", payload()), json!("x")),
+            Some(UNKNOWN_IA),
+            |e| passthrough(e, UNKNOWN_IA),
+        ),
+        (
+            "metadata value is not a string, under a 100 KB key",
+            |b| set_meta(b, &payload(), json!(1)),
+            Some(BAD_METADATA),
+            |e| passthrough(e, BAD_METADATA),
+        ),
+        (
+            "`ia.spec` is the payload",
+            |b| set_meta(b, META_SPEC, json!(payload())),
+            Some(SPEC_PARSE),
+            |e| matches!(e, OptimizerStateError::MalformedSpecMetadata { .. }),
+        ),
+        (
+            "`ia.schema-hash` is the payload",
+            |b| set_meta(b, META_SCHEMA_HASH, json!(payload())),
+            Some(SCHEMA_HASH),
+            |e| passthrough(e, SCHEMA_HASH),
+        ),
+        (
+            "`ia.model-hash` is the payload",
+            |b| set_meta(b, META_MODEL_HASH, json!(payload())),
+            Some(MODEL_HASH),
+            |e| passthrough(e, MODEL_HASH),
+        ),
+        // The checkpoint loader tolerates these plain keys: nothing to bound.
+        (
+            "`step` is the payload",
+            |b| set_meta(b, META_STEP, json!(payload())),
+            None,
+            |e| matches!(e, OptimizerStateError::MalformedMetadata { key, .. } if key == META_STEP),
+        ),
+        (
+            "`optimizer` is the payload",
+            |b| set_meta(b, META_OPTIMIZER, json!(payload())),
+            None,
+            |e| matches!(e, OptimizerStateError::UnsupportedOptimizer { .. }),
+        ),
+        (
+            "`optimizer_state_version` is the payload",
+            |b| set_meta(b, META_OPTIMIZER_STATE_VERSION, json!(payload())),
+            None,
+            |e| matches!(e, OptimizerStateError::MalformedMetadata { key, .. } if key == META_OPTIMIZER_STATE_VERSION),
+        ),
+    ];
+    assert_eq!(rows.len(), 12, "the channel table is part of the claim");
+
+    let mut fired = 0usize;
+    for (label, edit, ck_expect, st_expect) in &rows {
+        // Consumer 1: the validated loader, on the checkpoint baseline.
+        let bytes = edit(ck);
+        let path = write_temp("r4-channel-ck", &bytes);
+        match (
+            katakuri::checkpoint::load_validated(&path, &policy),
+            ck_expect,
+        ) {
+            (Err(e), Some(want)) => {
+                assert!(want(&e), "{label}: load_validated returned {e:.300}");
+                assert_one_line_within_cap(&e.to_string(), label);
+                fired += 1;
+            }
+            (Ok(_), None) => {}
+            (Ok(ok), Some(_)) => {
+                panic!("{label}: load_validated accepted a corrupt artifact: {ok:?}")
+            }
+            (Err(e), None) => {
+                panic!("{label}: load_validated should tolerate this channel, got {e:.300}")
+            }
+        }
+
+        // Consumer 2: the optimizer loader, on the optimizer baseline.
+        let bytes = edit(&st);
+        let e = load(&bytes, "r4-channel-st", &policy, &spec)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: the optimizer loader accepted a corrupt artifact"));
+        assert!(st_expect(&e), "{label}: optimizer loader returned {e:.300}");
+        assert_one_line_within_cap(&e.to_string(), label);
+        fired += 1;
+    }
+    // 12 optimizer rows + the 9 checkpoint rows that must reject.
+    assert_eq!(fired, 21, "every row fired its own variant");
 }

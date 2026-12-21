@@ -252,12 +252,14 @@ impl<'a> SafeTensors<'a> {
         let header_end = 8 + usize::try_from(header_len).expect("bounded by len");
         let header: Value = serde_json::from_slice(&bytes[8..header_end]).map_err(|e| {
             KatakuriError::HeaderParse {
-                // serde's messages are parser output, not untrusted text:
-                // a fixed phrase plus a line and column, never input bytes.
-                // Kept WHOLE (the position is the actionable part), with a
-                // control-character escape and a hard cap as a provenance-free
-                // backstop. PR #25 round 3: excerpting it here doubled serde's
-                // `\u0000` notation and cut away `at line 1 column 3`.
+                // serde's messages are parser output: a fixed phrase plus a
+                // line and column. The only input serde ever echoes is one
+                // integer literal, under `arbitrary_precision`'s private-number
+                // path — bounded. Kept WHOLE (the position is the actionable
+                // part), with a control-character escape and a RENDERED-size
+                // cap as a last-resort backstop. PR #25 round 3:
+                // excerpting it here doubled serde's `\u0000` notation and cut
+                // away `at line 1 column 3`.
                 detail: parser_message(&e.to_string()),
             }
         })?;

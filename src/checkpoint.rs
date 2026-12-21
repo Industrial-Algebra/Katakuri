@@ -380,7 +380,17 @@ fn path_excerpt(path: &Path) -> String {
     // required the whole suffix to validate, so one invalid byte at the end
     // slid the start forward through valid characters.)
     let mut start = true_len - CAP;
-    while start > 0 && bytes[start] & 0xC0 == 0x80 {
+    // Back up AT MOST three bytes — one fewer than the longest UTF-8 sequence
+    // — to the lead byte of a character straddling the cut. A longer run of
+    // continuation bytes is not a character but invalid UTF-8: stop there and
+    // let the lossy decode below render it, so the work is bounded by the cap
+    // whatever the path contains. (PR #25 round 4, P1: an unbounded
+    // look-behind walked back 99,936 positions over a path of `0x80` bytes
+    // and decoded all of it — 300,018 bytes.)
+    for _ in 0..3 {
+        if start == 0 || bytes[start] & 0xC0 != 0x80 {
+            break;
+        }
         start -= 1;
     }
     let kept = String::from_utf8_lossy(&bytes[start..]);
@@ -830,5 +840,48 @@ mod path_excerpt_tests_r2 {
         let out = path_excerpt(Path::new(std::ffi::OsStr::from_bytes(&raw)));
         let expected = format!("…{}é1234567890123 (114 bytes)", "x".repeat(49));
         assert_eq!(out, expected);
+    }
+    /// PR #25 round 4, P1: the round-3 fix backed up over continuation bytes
+    /// with NO limit, so a path of 100,000 × `0x80` — stray continuation
+    /// bytes, invalid UTF-8 rather than a character — walked back 99,936
+    /// positions and decoded the whole path (a 300,018-byte rendering).
+    #[test]
+    fn r4_stray_continuation_run_does_not_walk_back_the_whole_path() {
+        use std::os::unix::ffi::OsStrExt;
+        for byte in [0x80u8, 0xbf] {
+            let raw = vec![byte; 100_000];
+            let out = path_excerpt(Path::new(std::ffi::OsStr::from_bytes(&raw)));
+            assert!(
+                out.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES * 10 + 48,
+                "0x{byte:02x}: {} bytes",
+                out.len()
+            );
+            assert!(out.ends_with("(100000 bytes)"), "0x{byte:02x}: {out:.120}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod io_error_tests {
+    use super::*;
+
+    /// PR #25 round 4, P2: this bound was classed "equivalent" on the claim
+    /// that OS error text is short. It is locale-dependent — a Japanese
+    /// ENOENT renders 79 bytes — so the bound IS observable. Deterministic
+    /// witness with an oversized detail.
+    #[test]
+    fn r4_io_error_detail_is_a_bounded_excerpt() {
+        let error = io_error(Path::new("/x"), &"e".repeat(300));
+        let KatakuriError::CheckpointIo { path, detail } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(path, "/x");
+        assert_eq!(
+            detail.as_str(),
+            format!("{}... (300 bytes)", "e".repeat(64))
+        );
+        let full = error.to_string();
+        assert!(full.len() <= 1024, "{full}");
+        assert!(!full.contains('\n'), "{full}");
     }
 }

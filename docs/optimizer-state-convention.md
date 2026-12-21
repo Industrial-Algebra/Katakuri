@@ -212,7 +212,9 @@ nor a shape's rank (`[1, 1, …]` with 100,000 dims is a legal shape with a
 
 | Untrusted input | Rendering |
 |---|---|
-| metadata value, tensor name, malformed spec detail | `bounded_excerpt`: ≤ `MAX_DIAGNOSTIC_EXCERPT_BYTES` (64) input bytes, truncated on a UTF-8 boundary, control characters escaped (a diagnostic stays one line), true byte length stamped when truncated |
+| metadata value, tensor name, declared digest, caller-supplied I/O error text | `bounded_excerpt`: ≤ `MAX_DIAGNOSTIC_EXCERPT_BYTES` (64) input bytes, cut on a UTF-8 boundary, every character passed through `char::escape_debug` (a diagnostic stays one line), true byte length stamped when truncated |
+| malformed spec detail (`MlpSpecParse.detail`, passed through unchanged as `MalformedSpecMetadata.detail`) | a message naming the field and the problem; any offending value inside it is a `bounded_excerpt` — the message itself is not limited to 64 bytes |
+| parser error text (`HeaderParse.detail`, and invalid JSON inside `MlpSpecParse.detail`) | `parser_message`: kept whole, control characters escaped, at most 256 rendered bytes — a last-resort backstop no sampled serde message reaches |
 | shape | `shape_excerpt`: ≤ `MAX_DIAGNOSTIC_SHAPE_DIMS` (8) dims, true rank stamped when truncated |
 | list of names | `name_list_excerpt`: ≤ `MAX_DIAGNOSTIC_NAME_LIST` (4) entries, each bounded, then `... and N more` with the true remainder |
 
@@ -229,13 +231,14 @@ and the checkpoint loader can bound at the source) and are re-exported by
 field that holds an excerpt is lossy. Precisely, `bounded_excerpt` renders
 every input with `char::escape_debug`:
 
-- tab, carriage return and newline become `\t`, `\r`, `\n`; `'`, `"` and `\`
-  are backslash-escaped — in short inputs too;
-- control characters, combining marks, format characters, unassigned code
-  points and other non-printable characters become `\u{1f}`, `\u{301}`,
-  `\u{a0}`, …;
-- printable characters pass through, including most non-ASCII text: `é` and
-  `漢` are unchanged, while `a\u{301}` renders as `a\u{301}`.
+- NUL, tab, carriage return and newline become `\0`, `\t`, `\r`, `\n`;
+  `'`, `"` and `\` are backslash-escaped — in short inputs too;
+- every other character that is non-printable, or in Unicode's
+  `Grapheme_Extend` class, becomes `\u{…}`: U+001F, U+007F, U+00A0, U+0301 and
+  U+200D are escaped, while the spacing combining mark U+0903 is not;
+- every remaining printable character passes through, including most
+  non-ASCII text: `é` and `漢` are unchanged, while `a` followed by U+0301
+  renders as `a\u{301}`.
 
 Do not reason about *when* a value comes through unchanged: identity is
 **not guaranteed**. Three further rules:
@@ -244,14 +247,18 @@ Do not reason about *when* a value comes through unchanged: identity is
   length: `xxxx... (100000 bytes)`.
 - **An excerpt cannot identify which oversized value it came from.** Two
   different 100 KB declared hashes that share their first 64 bytes render
-  to the *same* 82-byte `expected` field. Compare against the raw value you
+  to the *same* `expected` field — 82 bytes when that prefix is ASCII, 402
+  when every kept byte is a control character needing a `\u{…}` escape.
+  Compare against the raw value you
   already hold; show the excerpt to a human.
-- **Parser messages are not excerpts.** serde's errors are a fixed phrase
-  plus a line and column — parser output, never input bytes — and are kept
-  whole, because the position is the only actionable part. (PR #25 round 3:
-  excerpting one doubled serde's own `\u0000` notation and cut away
-  `at line 1 column 3`.) A control-character escape and a 256-byte cap
-  remain as a provenance-free backstop.
+- **Parser messages are not excerpts.** serde's syntax errors are a fixed
+  phrase plus a line and column, and are kept whole, because the position is
+  the only actionable part. (PR #25 round 3: excerpting one doubled serde's
+  own `\u0000` notation and cut away `at line 1 column 3`.) The one input
+  serde ever echoes is a single integer literal, and only under the
+  `arbitrary_precision` feature's private-number path — at most 20 digits.
+  A control-character escape and a cap on the **rendered** size (256 bytes)
+  remain as a last-resort backstop.
 
 The affected public fields — every `String` field of `OptimizerStateError`
 and of the #23-bounded `KatakuriError` variants, each tagged on the field
@@ -259,8 +266,8 @@ itself. By rendering:
 
 | Rendering | Fields |
 |---|---|
-| whole field is an excerpt | `InvalidDtype.{tensor,dtype}`, `InvalidTensorInfo.tensor`, `OffsetOutOfBounds.tensor`, `SizeMismatch.tensor`, `SizeOverflow.tensor`, `OverlappingTensors.{first,second}`, `TensorNotFound.name`, `NonfiniteTensorValue.tensor`, `UnknownIaMetadata.key`, `ProvenanceMalformed.key` (a constant, in practice), `{Schema,Model}HashMismatch.expected`, `MissingMoment.param`, `UnexpectedTensor.name`, `ParameterMismatch.tensor`, `MomentDtypeMismatch.tensor`, `MomentShapeMismatch.{tensor,expected,actual}` (shapes), `UnsupportedOptimizer.found` |
-| message embedding an excerpt | `InvalidMetadata.reason`, `InvalidTensorInfo.reason`, `CheckpointIo.detail`, `WeightLayoutMismatch.detail` (the names and shapes inside it), `MlpSpecParse.detail`, `ParameterMismatch.detail`, `MalformedMetadata.detail`, `MalformedSpecMetadata.detail`, `PartialParameters.detail` (a `name_list_excerpt`) |
+| whole field is an excerpt | `InvalidDtype.{tensor,dtype}`, `InvalidTensorInfo.tensor`, `OffsetOutOfBounds.tensor`, `SizeMismatch.tensor`, `SizeOverflow.tensor`, `OverlappingTensors.{first,second}`, `TensorNotFound.name`, `NonfiniteTensorValue.tensor`, `UnknownIaMetadata.key`, `ProvenanceMalformed.key` (a constant, in practice), `{Schema,Model}HashMismatch.expected`, `CheckpointIo.detail` (operating-system error text), `MissingMoment.param`, `UnexpectedTensor.name`, `ParameterMismatch.tensor`, `MomentDtypeMismatch.tensor`, `MomentShapeMismatch.{tensor,expected,actual}` (shapes), `UnsupportedOptimizer.found` |
+| message embedding an excerpt | `InvalidMetadata.reason`, `InvalidTensorInfo.reason`, `WeightLayoutMismatch.detail` (the names and shapes inside it), `MlpSpecParse.detail`, `ParameterMismatch.detail`, `MalformedMetadata.detail`, `MalformedSpecMetadata.detail` (passed through unchanged from `MlpSpecParse.detail`), `PartialParameters.detail` (a `name_list_excerpt`) |
 | caller path | `CheckpointIo.path`, `CheckpointNotRegularFile.path` |
 | parser message, kept whole | `HeaderParse.detail`, and the JSON-error case of `MlpSpecParse.detail` |
 | **not** an excerpt — verbatim | `{Schema,Model}HashMismatch.actual` (this crate's own digest), `MissingMetadata.key` and `MalformedMetadata.key` (constants), `SpecMismatch.detail` (a fixed message) |

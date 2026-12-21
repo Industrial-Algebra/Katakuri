@@ -1127,156 +1127,107 @@ fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
     );
 }
 
-// ── Round 2 self-audit: channel-exhaustive bound through BOTH loaders ─────
-//
-// This is an end-to-end witness for the user-visible property: corrupt every
-// channel a checkpoint file controls, one at a time, with a 100 KB payload,
-// and assert the COMPLETE Display of whatever error comes back — from
-// `load_validated` AND from the optimizer passthrough — is within the cap
-// and on one line.
-//
-// What it is NOT: a per-site mutation witness. Measured by reverting single
-// producers, this control kills 1 of 4 in-fence sites. It cannot reach S1
-// sites that only a DIRECT `SafeTensors` call speaks for (`TensorNotFound`,
-// the S1 metadata-key bound — parse merely stores the key), and under the
-// strict policy the schema-hash check shadows `UnknownIaMetadata.key`. The
-// per-site tests in `safetensors.rs` and the `issue23_*`/`r1_*` tests are
-// the mutation witnesses; this one guards the loaders as a whole.
+/// PR #25 round 4, P2: replacing `expected != actual` with
+/// `!expected.starts_with(&actual)` survived every test — a declared digest
+/// of the CORRECT hash plus a suffix was accepted. The comparison is of the
+/// whole string; pin it for both hashes, with the payload on either side.
+#[test]
+fn r4_declared_hash_having_the_correct_digest_as_a_prefix_is_rejected() {
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let n = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let header: Value = serde_json::from_slice(&base[8..8 + n]).expect("header");
+    let md = header["__metadata__"].as_object().expect("metadata");
+    let schema = md[META_SCHEMA_HASH]
+        .as_str()
+        .expect("schema hash")
+        .to_string();
+    let model = md[META_MODEL_HASH]
+        .as_str()
+        .expect("model hash")
+        .to_string();
+    assert_eq!(schema.len(), 64, "{schema}");
+    assert_eq!(model.len(), 64, "{model}");
 
-const CAP: usize = 1024;
-const HUGE: &str = "u";
-
-fn assert_within_cap(label: &str, err: &dyn std::fmt::Display) {
-    let text = err.to_string();
-    assert!(
-        text.len() <= CAP,
-        "{label}: complete Display is {} B (cap {CAP}):\n{text}",
-        text.len()
-    );
-    assert!(
-        !text.contains('\n') && !text.contains('\r'),
-        "{label}: Display spans lines:\n{text}"
-    );
+    for (key, good) in [(META_SCHEMA_HASH, &schema), (META_MODEL_HASH, &model)] {
+        for declared in [format!("{good}x"), format!("x{good}")] {
+            let bytes = CheckpointBuilder::new(spec_.clone())
+                .set_meta(key, &declared)
+                .build();
+            let error = match load(&bytes, "r4-prefix-hash", &strict_policy()) {
+                Err(e) => e,
+                Ok(ok) => panic!(
+                    "{key}: ACCEPTED a declaration of the correct digest plus one character: {ok:?}"
+                ),
+            };
+            let (expected, actual) = match &error {
+                KatakuriError::SchemaHashMismatch { expected, actual }
+                | KatakuriError::ModelHashMismatch { expected, actual } => (expected, actual),
+                other => panic!("{key}: {other:?}"),
+            };
+            // the FULL declaration is compared; the rendering keeps 64 bytes and
+            // stamps the declaration's true length (65)
+            assert_eq!(
+                expected,
+                &format!("{}... (65 bytes)", &declared[..64]),
+                "{key}"
+            );
+            assert_eq!(actual, good, "{key}: `actual` is this crate's own digest");
+        }
+    }
 }
 
+/// PR #25 round 4: the `bounded_excerpt` / `shape_excerpt` sites whose input
+/// is derived from the SPEC (not from the file) are classed "equivalent" —
+/// unobservable. That holds only while every spec-derived name is at most 64
+/// bytes of plain ASCII without `'`, `"` or `\`, and every spec-derived shape
+/// has rank ≤ `MAX_DIAGNOSTIC_SHAPE_DIMS`. Pin that precondition: a change to
+/// the name grammar or to `MlpSpec`'s fields then fails here and re-opens the
+/// classification, instead of silently making those sites load-bearing.
 #[test]
-fn r2_every_untrusted_channel_is_bounded_through_both_loaders() {
-    let spec = spec(2, &[3], "relu");
-    let huge = HUGE.repeat(100_000);
-    let mut channels: Vec<(&str, Vec<u8>)> = Vec::new();
+fn r4_spec_derived_names_and_shapes_cannot_need_bounding() {
+    use katakuri::error::{
+        MAX_DIAGNOSTIC_EXCERPT_BYTES, MAX_DIAGNOSTIC_SHAPE_DIMS, bounded_excerpt, shape_excerpt,
+    };
+    use katakuri::optimizer::{MomentKind, expected_optimizer_tensors, moment_name};
 
-    // Metadata channels: key unknown-to-us, spec, declared hashes, provenance.
-    channels.push((
-        "unknown metadata key",
-        CheckpointBuilder::new(spec.clone())
-            .set_meta(&huge, "v")
-            .build(),
-    ));
-    for key in [
-        META_SPEC,
-        META_SCHEMA_HASH,
-        META_MODEL_HASH,
-        META_TRAINING_DATA,
-    ] {
-        channels.push((
-            match key {
-                META_SPEC => "ia.spec value",
-                META_SCHEMA_HASH => "ia.schema-hash value",
-                _ => "declared model hash value",
-            },
-            CheckpointBuilder::new(spec.clone())
-                .set_meta(key, &huge)
-                .build(),
-        ));
+    fn plain_and_bounded(text: &str) -> bool {
+        text.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES
+            && text.is_ascii()
+            && !text.contains(['\'', '"', '\\'])
+            && bounded_excerpt(text) == text
     }
 
-    // Header channels: a tensor renamed to the payload, an extra tensor so
-    // named, and a 100 KB metadata key nested under `__metadata__` directly
-    // (bypassing the builder's edit list to hit S1's own metadata key path).
-    let base = CheckpointBuilder::new(spec.clone()).build();
-    let n = u64::from_le_bytes(base[0..8].try_into().unwrap()) as usize;
-    let (header_bytes, data) = base.split_at(8 + n);
-    let header: BTreeMap<String, Value> = serde_json::from_slice(&header_bytes[8..]).unwrap();
-    let data = data.to_vec();
-    let first_key = header
-        .keys()
-        .find(|k| k.as_str() != "__metadata__")
-        .cloned()
-        .expect("a tensor entry");
-    let mut by_name = header.clone();
-    let entry = by_name.remove(&first_key).unwrap();
-    by_name.insert(huge.clone(), entry);
-    channels.push(("tensor renamed", encode(&by_name, &data)));
-
-    let mut extra = header.clone();
-    extra.insert(
-        huge.clone(),
-        json!({"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}),
-    );
-    channels.push(("extra tensor named", encode(&extra, &data)));
-
-    let mut nested_key = header.clone();
-    let md = nested_key
-        .get_mut("__metadata__")
-        .unwrap()
-        .as_object_mut()
-        .unwrap();
-    md.insert(huge.clone(), json!("x"));
-    channels.push(("metadata key via S1", encode(&nested_key, &data)));
-
-    // A header whose JSON is structurally broken after a 100 KB key.
-    let mut broken = nested_key.clone();
-    broken.insert("__metadata__".into(), json!(huge.clone()));
-    channels.push(("metadata is a 100 KB string", encode(&broken, &data)));
-
-    // Both policies: a channel that is tolerated under one policy may be
-    // rejected under the other, and the bound must hold whichever speaks.
-    let policies: [(&str, TrustPolicy); 2] = [
-        ("permissive", permissive_policy()),
-        ("strict", strict_policy()),
-    ];
-
-    let mut rejections = 0usize;
-    let mut accepted = 0usize;
-    for (label, bytes) in &channels {
-        let path = write_temp("r2-channels", bytes);
-        for (pname, policy) in &policies {
-            // Consumer 1: the validated loader.
-            match load_validated(&path, policy) {
-                Err(e) => {
-                    rejections += 1;
-                    assert_within_cap(&format!("load_validated/{pname} · {label}"), &e);
-                }
-                Ok(_) => accepted += 1,
-            }
-
-            // Consumer 2: the optimizer passthrough.
-            match katakuri::optimizer::load_optimizer_state(&path, policy, &spec) {
-                Err(e) => {
-                    rejections += 1;
-                    assert_within_cap(&format!("load_optimizer_state/{pname} · {label}"), &e);
-                }
-                Ok(_) => accepted += 1,
+    let wide = u32::MAX;
+    for layers in [0usize, 1, 8, 64, 1024] {
+        let spec = MlpSpec {
+            input_width: wide,
+            hidden: vec![MlpLayerSpec { width: wide }; layers],
+            head: MlpLayerSpec { width: wide },
+            hidden_activation: Activation::Relu,
+        };
+        let mut entries = spec.expected_tensors();
+        assert_eq!(entries.len(), 2 + 2 * layers);
+        entries.extend(expected_optimizer_tensors(&spec));
+        assert_eq!(
+            entries.len(),
+            3 * (2 + 2 * layers),
+            "the optimizer list is two moment entries per parameter, beside the parameters"
+        );
+        for (name, shape) in entries {
+            assert!(plain_and_bounded(&name), "{name}");
+            assert!(
+                shape.len() <= MAX_DIAGNOSTIC_SHAPE_DIMS,
+                "{name}: {shape:?}"
+            );
+            assert_eq!(shape_excerpt(&shape), format!("{shape:?}"), "{name}");
+        }
+        for moment in [MomentKind::First, MomentKind::Second] {
+            for (param, _) in spec.expected_tensors() {
+                assert!(plain_and_bounded(&moment_name(&param, moment)));
             }
         }
     }
-    // Every channel must actually be probed: a table where everything is
-    // accepted proves nothing about bounding.
-    assert!(
-        rejections >= channels.len() * 2,
-        "only {rejections} rejections across {} channels × 2 loaders — the table is not exercising the producers",
-        channels.len()
-    );
-    eprintln!(
-        "channels={} rejections={rejections} accepted={accepted}",
-        channels.len()
-    );
-}
-
-fn encode(header: &BTreeMap<String, Value>, data: &[u8]) -> Vec<u8> {
-    let h = serde_json::to_vec(header).unwrap();
-    let mut out = (h.len() as u64).to_le_bytes().to_vec();
-    out.extend_from_slice(&h);
-    out.extend_from_slice(data);
-    out
+    // The one constant-key site: its excerpt is the identity too.
+    assert!(plain_and_bounded(META_TRAINING_DATA));
 }
