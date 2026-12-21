@@ -1023,8 +1023,13 @@ mod tests {
 
     #[test]
     fn parse_rejects_size_overflow() {
-        let header =
-            json!({"w": {"dtype": "F64", "shape": [u64::MAX, u64::MAX], "data_offsets": [0, 0]}});
+        // Three `u32::MAX` dimensions: each fits a 32-bit `usize`, and their
+        // product overflows on every target — (2^32 - 1)^2 already exceeds a
+        // 32-bit `usize`, and the cube a `u64`. (PR #25 round 7, P3: with
+        // `u64::MAX` dimensions a 32-bit target rejected the DIMENSIONS, with
+        // `InvalidTensorInfo`, before any product was formed — so this test
+        // failed under wasm32, on `develop` too.)
+        let header = json!({"w": {"dtype": "F64", "shape": [u32::MAX, u32::MAX, u32::MAX], "data_offsets": [0, 0]}});
         let bytes = build_file(&header, &[]);
         assert!(matches!(
             SafeTensors::parse(&bytes),

@@ -248,8 +248,12 @@ Do not reason about *when* a value comes through unchanged: identity is
 - **An excerpt cannot identify which oversized value it came from.** Two
   different 100 KB declared hashes that share their first 64 bytes render
   to the *same* `expected` field. Its size depends on what those 64 kept
-  bytes are: 82 when none needs an escape — ASCII, or printable multi-byte
-  text such as `é` (50,000 of them fill the 64 bytes); 146 when each is an
+  bytes are. The cut is backed up to a character boundary when byte 64
+  splits one, so 61 to 64 bytes are kept and fewer kept bytes render fewer:
+  100,000 three-byte characters followed by one ASCII byte keep 21 whole
+  characters — 63 bytes — and render 81. 82 is the case of 64 kept bytes,
+  none needing an escape — ASCII, or printable multi-byte text such as `é`
+  (50,000 of them are the 100 KB value); 146 when each is an
   apostrophe (`'` → `\'`) or NUL (`\0`); 338 for U+0001 (`\u{1}`, five
   bytes); 402 for U+001F (`\u{1f}`, six bytes). In general a truncated
   excerpt is at most `64 × 6` bytes of escapes plus its length stamp
@@ -258,7 +262,8 @@ Do not reason about *when* a value comes through unchanged: identity is
 - **Parser messages are not excerpts.** serde's syntax errors are a fixed
   phrase plus a line and column, and are kept whole, because the position is
   the only actionable part. (PR #25 round 3: excerpting one doubled serde's
-  own `\u0000` notation and cut away `at line 1 column 3`.) Input is
+  own `\u0000` notation and cut away `at line 1 column 3`.) These parsers
+  read into an untyped `serde_json::Value`; for such a target, input is
   echoed in exactly one kind of place: a document carrying one of serde's
   private keys, which have a meaning only under a feature this crate does
   not enable but a downstream crate can unify in —
@@ -266,21 +271,34 @@ Do not reason about *when* a value comes through unchanged: identity is
   boolean) and `$serde_json::private::RawValue` (`raw_value`: a float, an
   integer or a boolean). Each echo is ONE scalar literal, bounded by serde's
   own formatting rather than by the input: an integer within u64/i64 (at
-  most 20 digits), a boolean, or an f64 in shortest form (23 bytes in the
-  longest sample). A string value is never echoed as a string: under
-  `arbitrary_precision` the `Number` key's string is parsed as a number, and
+  most 20 digits), a boolean, or an f64 in shortest form with an exponent
+  (24 bytes at most: a sign, seventeen significant digits and their point,
+  a five-character exponent). A string value is never echoed as a string:
+  under `arbitrary_precision` the `Number` key's string is parsed as a
+  number, and
   under `raw_value` the `RawValue` key's string is reparsed as JSON (text
   that is not JSON is a fixed phrase; an inner document carrying the other
   key behaves as the outer one, so an inner scalar may be echoed — as a
   bounded literal). Only the first key of an object is examined, at any
   depth. A `RawValue` string may nest the `RawValue` key; each level escapes
   the one inside it, so the size nearly doubles per level and a 100 MB header
-  holds fewer than 25. A number token under an inner `Number` key echoes the
-  category `number`, never its digits. The
-  sampled battery — 37 malformed documents (asserted invalid in every
-  feature configuration) plus both keys with twenty values each, through
-  both entry points, under four feature configurations — has 101 bytes as
-  its longest message.
+  holds fewer than 25. A number token under an inner `Number` key is
+  echoed as serde met it: an integer within u64/i64 WITH its digits, every
+  other number as the category `number`. (PR #25 round 7, P2: this said
+  "never its digits", on the strength of one oversized token.) A TYPED
+  target would instead echo a string given where a number is expected, in
+  full — the reason the header is not read into one. The sampled battery —
+  37 malformed documents (asserted invalid in every feature configuration)
+  plus both keys with twenty values each, through both entry points, under
+  four feature configurations — is evidence for this, not a proof. The
+  longest message on record is 105 bytes: a 20-digit integer after 100,000
+  bytes of leading whitespace, at column 100,052. The
+  longest a header under the 100 MB cap can produce is 116 bytes:
+  `invalid type: integer `<20 digits>`, expected string containing a number
+  at line <9 digits> column <9 digits>` — 78 fixed bytes, a literal of at
+  most 20 digits, and a line and a column of at most 9 digits each (a
+  document of 100,000,000 bytes has at most 100,000,001 lines, and
+  columns). (Round 7, P3: this said 101.)
   A control-character escape and a cap on the **rendered** size (256 bytes,
   the whole field: head, tail and length stamp) remain as a last-resort
   backstop. Should it ever trip, the cut keeps the tail — `<head> ...

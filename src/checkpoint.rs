@@ -561,9 +561,10 @@ const LAYOUT_DISPLAY_PREFIX_BYTES: usize = 24;
 ///   at most 2,040,816 fit in a header under S1's 100 MB cap;
 /// - expected tensors — at most two per tensor (dtype and shape). A parsed
 ///   spec has at most 8 hidden layers plus the head: 18 tensors, 36
-///   divergences. A hand-built `MlpSpec` may hold more layers, each a 4-byte
-///   `MlpLayerSpec` contributing at most two divergences, so `10^13`
-///   divergences would take 20 TB of spec.
+///   divergences. A hand-built `MlpSpec` may hold more layers. Each is a
+///   4-byte `MlpLayerSpec` holding two tensors — a weight and a bias — and
+///   so contributes at most FOUR divergences; `10^13` divergences would take
+///   10 TB of spec. (PR #25 round 7, P3: this said two per layer, and 20 TB.)
 ///
 /// `N` therefore stays far below `10^14`. A debug assertion at the render
 /// site checks the clause against this reserve.
