@@ -123,42 +123,64 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// own formatting rather than by the input:
 ///
 /// - an integer that fits u64 or i64 is echoed with its digits — at most 20:
-///   ``invalid type: integer `42`, …``. A negative zero, an exponent form and
-///   an out-of-range integer are NOT integers to serde: they give the
-///   category ``invalid type: number, …``;
+///   ``invalid type: integer `42`, …`` — under either key;
 /// - a boolean is echoed as a literal; `null`, a sequence and a map as
-///   categories;
-/// - with `arbitrary_precision` on, every non-integer number is the category
-///   `number`; with `raw_value` on ALONE a float — and an integer beyond u64
-///   and i64 — is echoed in serde's shortest form, WITH an exponent
-///   (``floating point `1.5` ``, ``floating point `1.8446744073709552e+19` ``),
-///   a literal of at most 24 bytes. (Not Rust's `Display`, which never uses
-///   an exponent; `r7_float_tokens_under_raw_value_alone_echo_in_shortest_form`
-///   scans 200,000 floats for that maximum.)
+///   categories — under either key;
+/// - under `arbitrary_precision` every OTHER number — a negative zero, an
+///   exponent form, a float, an out-of-range integer — is the category
+///   ``invalid type: number, …``;
+/// - under `raw_value` ALONE a number that is not such an integer but PARSES
+///   as a finite f64 — a float, or an integer beyond u64 and i64 — is echoed
+///   in serde's shortest form: FIXED notation for magnitudes from `1e-5` up
+///   to below `1e16` (`` `1.5` ``, `` `100.0` ``,
+///   `` `-0.000011133103624439069` ``), SCIENTIFIC outside them (`` `1e-6` ``,
+///   `` `1e+16` ``, `` `1.7976931348623157e+308` ``) — checked on both sides
+///   of each boundary and on every value of the test's scan. The literal is
+///   at most 24 bytes in EITHER form. A number that overflows f64 is `number out of range` before any
+///   type check: 308 nines parse, 309 do not — with both keys on it parses
+///   instead, `arbitrary_precision` keeping it as a number. (PR #25 rounds 7
+///   and 8: this
+///   said "23 bytes", then "WITH an exponent" — one sample's form taken for
+///   the rule. It is not Rust's `Display`, which never uses an exponent and
+///   would print 309 digits for `f64::MAX`.)
 ///
 /// `$serde_json::private::Number` (`arbitrary_precision`) expects a string
-/// and parses it as a number, so a string is never echoed as a string.
+/// and parses it as a number, so a string is never echoed as a string. A
+/// malformed number is `invalid number` (`"abc"`, `"1x"`, `"01"`); an
+/// INCOMPLETE one ends in `EOF` (`"1e"`, `"-"`, `"1e+"`); an empty one is
+/// `EOF` at column 0.
 /// `$serde_json::private::RawValue` (`raw_value`) expects a string and
-/// REPARSES it as JSON: text that is not JSON fails with a fixed syntax
-/// phrase (`expected value`, `trailing characters`, `trailing comma`, `EOF
-/// while parsing a value`, …), JSON text is accepted, and an inner document
-/// carrying the other key behaves as the outer one. Only the FIRST key of an
+/// REPARSES it as JSON, and the FIRST error wins: text that is not JSON
+/// fails with a fixed syntax phrase (`expected value`, `trailing
+/// characters`, `trailing comma`, `EOF while parsing a value`, `number out
+/// of range`, `invalid number`, …), JSON text is accepted, and an inner
+/// document carrying a private key behaves as the outer one — its type
+/// error is raised BEFORE trailing garbage is reached (a string holding
+/// `{"…RawValue":42} x` gives ``invalid type: integer `42`, …``, although it
+/// is not valid JSON). An inner scalar may thus be echoed, as a bounded
+/// literal, never as the string that contained it. Only the FIRST key of an
 /// object is examined, at any depth. A `RawValue` string may nest the
 /// `RawValue` key; each level escapes the one inside it, so the size nearly
 /// doubles per level and a 100 MB header holds fewer than 25.
 ///
 /// The longest message a header-bounded input can produce is therefore
 /// ``invalid type: integer `<20 digits>`, expected string containing a number
-/// at line <9 digits> column <9 digits>`` — 116 bytes. (PR #25 round 7, P3:
-/// this said 101, the longest of one sample, with a shorter column.) A spec
-/// string of no bounded length adds only the digits of its line and column.
+/// at line <8 digits> column <8 digits>`` — 114 bytes. Both coordinates are
+/// counted in bytes of the input (serde_json 1.0.154: line − 1 + column ≤
+/// input length), so at the 100 MB cap their digits sum to at most 16 — a
+/// 9-digit line leaves the other at most one. Eight and eight is attainable,
+/// and is built in the test, as is the float shape's 108. (PR #25 round 7,
+/// P3: this said 101, one sample. Round 8, P2: 116 and 110, two 9-digit
+/// coordinates assumed at once.) A spec string of no bounded length adds
+/// only the digits of its line and column.
 ///
 /// The sampled battery — 37 malformed documents, asserted invalid through
 /// both entry points in every feature configuration, plus both private keys
 /// with twenty values each, under four feature configurations — is EVIDENCE
-/// for this, not proof. The longest message on record is 105 bytes: the
-/// 20-digit integer after 100,000 bytes of leading whitespace, at column
-/// 100052 — pinned, with the 116 bound, by
+/// for this, not proof. The longest message on record is that 114-byte
+/// witness; the 105-byte sample round 7 cited (the 20-digit integer after
+/// 100,000 bytes of leading whitespace, at column 100052) is pinned beside
+/// it, with both bounds, by
 /// `r7_float_tokens_under_raw_value_alone_echo_in_shortest_form`. The cap is
 /// a last-resort backstop — a cut keeps the tail, where the position is —
 /// not a bound any sampled message approaches.
@@ -673,15 +695,36 @@ mod bounded_excerpt_size_tests {
         // Byte 64 splits a character: the kept prefix is backed up to its
         // start. 33,333 three-byte characters and one ASCII byte are 100,000
         // bytes needing no escape — and render 81, because 21 characters fit.
+        // The WHOLE rendering is asserted, so that a wrong length in the
+        // stamp cannot hide behind a right total (round 8, P3: a mutant
+        // stamping `100001` passed a length-only assertion).
         let split = format!("{}a", "漢".repeat(N / 3));
         assert_eq!(split.len(), N);
+        assert_eq!(
+            bounded_excerpt(&split),
+            format!("{}... ({N} bytes)", &split[..63])
+        );
         assert_eq!(bounded_excerpt(&split).len(), 63 + STAMP);
         // An escape inside the kept prefix makes up the difference: 62 ASCII
         // bytes, an apostrophe, then the split character — 63 bytes kept, 64
         // rendered, so 82 again. Size is not a function of "needs an escape".
         let offset = format!("{}'{}x", "x".repeat(62), "漢".repeat((N - 64) / 3));
         assert_eq!(offset.len(), N);
+        assert_eq!(
+            bounded_excerpt(&offset),
+            format!("{}\\'... ({N} bytes)", "x".repeat(62))
+        );
         assert_eq!(bounded_excerpt(&offset).len(), 64 + STAMP);
+        // Fewer kept bytes, MORE rendered: 63 bytes of U+001F before a split
+        // three-byte character keep 63 bytes and render 63 x 6 + the stamp.
+        // (Round 8, P2: the docs said "fewer kept bytes render fewer".)
+        let control = format!("{}漢{}", "\u{1f}".repeat(63), "x".repeat(N - 66));
+        assert_eq!(control.len(), N);
+        assert_eq!(
+            bounded_excerpt(&control),
+            format!("{}... ({N} bytes)", "\\u{1f}".repeat(63))
+        );
+        assert_eq!(bounded_excerpt(&control).len(), 63 * 6 + STAMP);
         assert_eq!(
             bounded_excerpt(&'\''.to_string().repeat(N)).len(),
             64 * 2 + STAMP,
@@ -892,8 +935,8 @@ mod parser_message_tests {
     fn serde_messages_do_not_trip_the_backstop_sampled() {
         /// No sampled message comes near the cap: this is half of it.
         const SAMPLED_MAX: usize = 128;
-        /// The longest scalar literal serde may echo: an f64 in shortest form with an
-        /// exponent — 24 bytes at most; an integer is at most 20. Both are pinned by
+        /// The longest scalar literal serde may echo: an f64 in shortest form, fixed
+        /// or scientific — 24 bytes at most; an integer is at most 20. Both are pinned by
         /// `r7_float_tokens_under_raw_value_alone_echo_in_shortest_form`.
         const LITERAL_MAX: usize = 32;
         let cap = MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES;
@@ -1118,7 +1161,11 @@ mod parser_message_tests {
     /// Which private keys serde_json currently gives a meaning to. That
     /// depends on the features a build unifies in, which this crate does not
     /// enable; a non-string scalar under a key is an error only when the key
-    /// is active.
+    /// is active. Both probes use a BOOLEAN on purpose: with
+    /// `arbitrary_precision` every float goes through `NumberFromString`, so
+    /// a float can fail to parse for reasons that have nothing to do with
+    /// the key (round 8: under a simulated all-strings-echoed serde the float
+    /// probe misreported `raw_value` as active).
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
     struct ActiveKeys {
         number: bool,
@@ -1132,61 +1179,122 @@ mod parser_message_tests {
             )
             .is_err(),
             raw_value: serde_json::from_str::<serde_json::Value>(
-                r#"{"$serde_json::private::RawValue":0.125}"#,
+                r#"{"$serde_json::private::RawValue":true}"#,
             )
             .is_err(),
         }
     }
 
-    /// PR #25 round 7 (the author's own probe while fixing P2-1 — not a
-    /// finding): what serde echoes for a FLOAT token, and how long it can be.
-    /// With `arbitrary_precision` on, every non-integer is the category
-    /// `number`. With `raw_value` ALONE a float token — and an integer beyond
-    /// u64 and i64 — is echoed in serde's shortest form, WITH an exponent
-    /// (``floating point `1e+21` ``, ``floating point `-0.0` ``). The longest
-    /// such literal is 24 bytes: a sign, seventeen significant digits and
-    /// their point, and a five-character exponent, as in
-    /// `-1.2345678901234567e-308`. That is NOT Rust's `Display`, which never
-    /// uses an exponent and would print 309 digits for `f64::MAX`; the scan
-    /// below is the witness — 200,000 float bit patterns, each rendered by
-    /// serde itself, every literal at most 24 bytes and a finite number. The
+    /// PR #25 rounds 7 and 8 (the author's own probes — not findings of
+    /// either round): what serde echoes for number tokens, and how long a
+    /// message can be.
+    ///
+    /// With `arbitrary_precision` on, every number that is not an integer
+    /// within u64/i64 is the category `number`. With `raw_value` ALONE a
+    /// number that is not such an integer but parses as a finite f64 — a
+    /// float, or an integer beyond range — is echoed in serde's shortest
+    /// form: FIXED notation for magnitudes from `1e-5` up to below `1e16`
+    /// (`1.5`, `100.0`, `-0.000011133103624439069`), SCIENTIFIC outside them
+    /// (`1e-6`, `1e+16`, `5e-324`, `1.7976931348623157e+308`) — checked on
+    /// both sides of each boundary and on every value of the scan. The
+    /// literal is at most 24 bytes in EITHER form. A number that overflows f64 is `number out
+    /// of range` before any type check: 308 nines parse, 309 do not. That
+    /// is not Rust's `Display`, which never uses an exponent and would print
+    /// 309 digits for `f64::MAX`. (Round 7 said "WITH an exponent"; round 8,
+    /// P2: `1e2` echoes `100.0`.)
+    ///
+    /// The scan is the witness for the maximum: 200,000 bit patterns from a
+    /// fixed seed, of which 199,904 are finite and rendered — 96 are not
+    /// numbers — and the longest literal is 24 bytes in each form. The
     /// literal is the shortest form of the value serde_json PARSED, which is
     /// not always the token's exact value: its default float parsing is not
-    /// correctly rounded (that is its `float_roundtrip` feature) and the scan
-    /// met deviations of one and two units in the last place. So no
-    /// round-trip is asserted here — the first version of this test asserted
-    /// an exact one, and the scan refuted it.
+    /// correctly rounded (that is its `float_roundtrip` feature) and the
+    /// scan met deviations of one and two units in the last place. So no
+    /// round-trip is asserted.
     ///
-    /// From the real messages it also pins the documented bound. An
-    /// `invalid type` message is a fixed part, the literal, and the line and
-    /// column; a document under the 100 MB cap has at most 100,000,001 lines
-    /// — and columns — so both are at most 9 digits. The longest message of
-    /// any shape is the `Number` key given a 20-digit integer: 116 bytes.
+    /// The bound. An `invalid type` message is a fixed part, the literal,
+    /// and the line and column. serde_json counts both in bytes of the input
+    /// (1.0.154: line − 1 + column ≤ input length), so for a document under
+    /// the 100 MB cap their DIGITS sum to at most 16 — a 9-digit line leaves
+    /// the other at most one. The longest message of any shape is therefore
+    /// the `Number` key given a 20-digit integer at an 8-digit line and
+    /// column: 78 + 20 + 16 = 114 bytes; the float shape's is 68 + 24 + 16 =
+    /// 108. Both are BUILT here, from real documents of 20,000,052 and
+    /// 20,000,058 bytes, not estimated. (Round 7 said 116 and 110, assuming
+    /// two 9-digit coordinates at once; round 8, P2.)
     #[test]
     fn r7_float_tokens_under_raw_value_alone_echo_in_shortest_form() {
         const NUMBER: &str = "$serde_json::private::Number";
         const RAW: &str = "$serde_json::private::RawValue";
+        const CAP: usize = crate::safetensors::MAX_HEADER_BYTES as usize;
         let active = active_keys();
-        // the column just after the token: `{`, `"`, the key, `"`, `:`, the token
+        // the column just after a token that follows `{`, `"`, the key, `"`, `:`
         let column_after = |key: &str, token: &str| 2 + key.len() + 2 + token.len();
-        let message = |key: &str, token: &str| {
-            let doc = format!("{{\"{key}\":{token}}}");
-            serde_json::from_str::<serde_json::Value>(&doc)
+        let message = |doc: &str| {
+            serde_json::from_str::<serde_json::Value>(doc)
                 .err()
                 .map(|e| e.to_string())
         };
-        // the longest a message of this SHAPE can be: its length with the
-        // line and the column grown to 9 digits
-        let bound = |raw: &str| {
-            let (_, tail) = raw.rsplit_once(" at line ").expect("a position");
-            let (line, column) = tail.split_once(" column ").expect("a column");
-            raw.len() + 18 - line.len() - column.len()
+        let keyed = |key: &str, token: &str| message(&format!("{{\"{key}\":{token}}}"));
+        let digits = |mut n: usize| {
+            let mut d = 1;
+            while n >= 10 {
+                n /= 10;
+                d += 1;
+            }
+            d
         };
 
+        // The most digits a line and a column can carry together. With
+        // `line - 1 + column <= input length`, a line of `dl` digits and a
+        // column of `dc` digits need at least (10^(dl-1) - 1) + 10^(dc-1)
+        // bytes, and that is enough; so take every feasible split's larger
+        // sum. Checked against trying every split where that is affordable.
+        let position_digits = |input: usize| {
+            // a column of at least one
+            let column_at_least_one = (1..=digits(input + 1))
+                .flat_map(|dl| (1..=digits(input.max(1))).map(move |dc| (dl, dc)))
+                .filter(|&(dl, dc)| {
+                    10usize.pow(dl as u32 - 1) - 1 + 10usize.pow(dc as u32 - 1) <= input
+                })
+                .map(|(dl, dc)| dl + dc)
+                .max()
+                .unwrap_or(0);
+            // column 0 is a position too (`at line 1 column 0`), and costs nothing
+            column_at_least_one.max(digits(input + 1) + 1)
+        };
+        for input in [
+            0usize, 1, 9, 10, 11, 99, 100, 101, 999, 1_000, 10_000, 99_999,
+        ] {
+            let exhaustive = (0..=input)
+                .map(|before| digits(before + 1) + digits(input - before))
+                .max()
+                .unwrap();
+            assert_eq!(position_digits(input), exhaustive, "input {input}");
+        }
+        assert_eq!(position_digits(CAP), 16);
+        // a 9-digit line leaves the column at most one digit
+        assert_eq!(digits(100_000_000usize) + digits(CAP - 99_999_999), 10);
+
+        // An 8-digit line and an 8-digit column: 10^7 - 1 newlines, then
+        // 10^7 spaces, then the document — line 10000000, and the column is
+        // 10^7 more than the document gives.
+        let positioned = |key: &str, token: &str| {
+            let doc = format!(
+                "{}{}{{\"{key}\":{token}}}",
+                "\n".repeat(10_000_000 - 1),
+                " ".repeat(10_000_000)
+            );
+            assert!(doc.len() <= CAP, "{}", doc.len());
+            message(&doc).expect("an echo")
+        };
+        let column_there = |key: &str, token: &str| 10_000_000 + column_after(key, token);
+        let nines = |n: usize| "9".repeat(n);
+
         if active.number {
-            // both keys on: a float, or an integer beyond range, is a category
-            // (with `arbitrary_precision` ALONE the `RawValue` key is an
-            // ordinary one, and such a document parses)
+            // both keys on: a float, an out-of-range integer, or an overflow
+            // is a category (with `arbitrary_precision` ALONE the `RawValue`
+            // key is an ordinary one, and such a document parses)
             if active.raw_value {
                 for token in [
                     "1.5",
@@ -1195,83 +1303,122 @@ mod parser_message_tests {
                     "1.7976931348623157e308",
                     "18446744073709551616",
                     "-0",
+                    nines(309).as_str(),
                 ] {
                     let want = format!(
                         "invalid type: number, expected raw value at line 1 column {}",
                         column_after(RAW, token)
                     );
-                    assert_eq!(
-                        message(RAW, token).as_deref(),
-                        Some(want.as_str()),
-                        "{token}"
-                    );
+                    assert_eq!(keyed(RAW, token).as_deref(), Some(want.as_str()), "{token}");
                 }
             }
-            let longest = message(NUMBER, "18446744073709551615").expect("an echo");
+            let small = keyed(NUMBER, "18446744073709551615").expect("an echo");
             assert_eq!(
-                longest,
+                small,
                 "invalid type: integer `18446744073709551615`, expected string containing a \
                  number at line 1 column 52"
             );
-            assert_eq!(bound(&longest), 116);
-            // the longest message on record: that integer after 100,000 bytes
-            // of leading whitespace, so its column is 100,052 — six digits —
-            // and the message 105 bytes (78 + 20 + 1 + 6)
-            let padded = format!(
+            // the fixed part of this shape, from a real message
+            let fixed = small.len() - 20 - 1 - digits(52);
+            let witness = positioned(NUMBER, "18446744073709551615");
+            assert_eq!(
+                witness,
+                format!(
+                    "invalid type: integer `18446744073709551615`, expected string containing a \
+                     number at line 10000000 column {}",
+                    column_there(NUMBER, "18446744073709551615")
+                )
+            );
+            assert_eq!(witness.len(), fixed + 20 + position_digits(CAP));
+            assert_eq!(witness.len(), 114);
+            // the 105-byte sample round 7 cited: that integer after 100,000
+            // bytes of leading whitespace, at column 100052 (78 + 20 + 1 + 6)
+            let sample = message(&format!(
                 "{}{{\"{NUMBER}\":18446744073709551615}}",
                 " ".repeat(100_000)
-            );
-            let sample = serde_json::from_str::<serde_json::Value>(&padded)
-                .err()
-                .map(|e| e.to_string())
-                .expect("an echo");
+            ))
+            .expect("an echo");
             assert_eq!(
                 sample,
                 "invalid type: integer `18446744073709551615`, expected string containing a \
                  number at line 1 column 100052"
             );
             assert_eq!(sample.len(), 105);
-            assert_eq!(bound(&sample), 116);
             return;
         }
         if !active.raw_value {
             // neither key active: nothing is echoed, so there is nothing to observe
-            assert_eq!(message(RAW, "1.5"), None);
+            assert_eq!(keyed(RAW, "true"), None);
             return;
         }
 
-        // `raw_value` alone: the vocabulary, exactly
+        // `raw_value` alone: the vocabulary, exactly — both notations, the
+        // extrema, negative zero, and integers beyond range as floats
         for (token, literal) in [
             ("1.5", "1.5"),
             ("0.1", "0.1"),
+            ("1e2", "100.0"),
+            ("1e15", "1000000000000000.0"),
+            ("1e16", "1e+16"),
+            ("1234567890123456.7", "1234567890123456.8"),
+            ("1.0000001e16", "1.0000001e+16"),
             ("1e21", "1e+21"),
+            ("1e-5", "0.00001"),
+            ("1e-6", "1e-6"),
+            ("9.9999999e-5", "0.000099999999"),
+            ("9.999999e-6", "9.999999e-6"),
             ("1e-7", "1e-7"),
             ("5e-324", "5e-324"),
+            ("2.2250738585072014e-308", "2.2250738585072014e-308"),
             ("1.7976931348623157e308", "1.7976931348623157e+308"),
+            ("-1.7976931348623157e308", "-1.7976931348623157e+308"),
             ("-1.2345678901234567e-308", "-1.2345678901234567e-308"),
-            // beyond u64 and i64: a float, not a category
+            ("-0.000011133103624439069", "-0.000011133103624439069"),
             ("18446744073709551616", "1.8446744073709552e+19"),
+            ("-9223372036854775809", "-9.223372036854776e+18"),
             ("-0", "-0.0"),
+            ("0.0", "0.0"),
         ] {
             let want = format!(
                 "invalid type: floating point `{literal}`, expected raw value at line 1 column {}",
                 column_after(RAW, token)
             );
-            assert_eq!(
-                message(RAW, token).as_deref(),
-                Some(want.as_str()),
-                "{token}"
-            );
-            assert_eq!(bound(&want), 68 + literal.len() + 18, "{token}");
+            assert_eq!(keyed(RAW, token).as_deref(), Some(want.as_str()), "{token}");
         }
-        let longest_float = message(RAW, "-1.2345678901234567e-308").expect("an echo");
-        assert_eq!(bound(&longest_float), 110);
+        // a number that overflows f64 fails BEFORE any type check: 308
+        // nines are a finite float and are echoed; 309 are out of range
+        assert!(
+            keyed(RAW, &nines(308))
+                .unwrap()
+                .starts_with("invalid type: floating point `"),
+        );
+        for token in ["1e999", nines(309).as_str(), nines(400).as_str()] {
+            let want = format!(
+                "number out of range at line 1 column {}",
+                column_after(RAW, token)
+            );
+            assert_eq!(keyed(RAW, token).as_deref(), Some(want.as_str()), "{token}");
+        }
+        // the float shape's bound, from a real message
+        let small = keyed(RAW, "-1.2345678901234567e-308").expect("an echo");
+        assert_eq!(small.len(), 68 + 24 + 1 + digits(58));
+        let witness = positioned(RAW, "-1.2345678901234567e-308");
+        assert_eq!(
+            witness,
+            format!(
+                "invalid type: floating point `-1.2345678901234567e-308`, expected raw value at \
+                 line 10000000 column {}",
+                column_there(RAW, "-1.2345678901234567e-308")
+            )
+        );
+        assert_eq!(witness.len(), 68 + 24 + position_digits(CAP));
+        assert_eq!(witness.len(), 108);
 
         // the scan: every finite float's literal is serde's shortest form —
-        // at most 24 bytes, and a finite number
+        // at most 24 bytes in either notation, and a finite number
         const PREFIX: &str = "invalid type: floating point `";
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
-        let (mut longest, mut scanned) = (0, 0);
+        let (mut longest_fixed, mut longest_scientific, mut scanned) = (0, 0, 0);
         for _ in 0..200_000 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
@@ -1286,7 +1433,7 @@ mod parser_message_tests {
                 "`, expected raw value at line 1 column {}",
                 column_after(RAW, &token)
             );
-            let raw = message(RAW, &token).unwrap_or_else(|| panic!("{token} parsed"));
+            let raw = keyed(RAW, &token).unwrap_or_else(|| panic!("{token} parsed"));
             assert!(
                 raw.starts_with(PREFIX) && raw.ends_with(&suffix),
                 "{token} -> {raw}"
@@ -1297,11 +1444,30 @@ mod parser_message_tests {
                 "{token} -> {literal}"
             );
             assert!(literal.len() <= 24, "{token} -> {literal}");
-            longest = longest.max(literal.len());
+            // which notation: FIXED for magnitudes from 1e-5 up to below
+            // 1e16 (and for zero), SCIENTIFIC outside them — on both sides
+            // of each boundary in the fixtures above, and here on every
+            // value of the scan
+            let magnitude = f.abs();
+            let fixed = f == 0.0 || (1e-5..1e16).contains(&magnitude);
+            assert_eq!(
+                !literal.contains('e'),
+                fixed,
+                "{token} -> {literal}: notation"
+            );
+            if literal.contains('e') {
+                longest_scientific = longest_scientific.max(literal.len());
+            } else {
+                longest_fixed = longest_fixed.max(literal.len());
+            }
             scanned += 1;
         }
-        assert!(scanned > 199_000, "{scanned} floats scanned");
-        assert_eq!(longest, 24, "the scan must reach the bound it asserts");
+        assert_eq!(scanned, 199_904, "of 200,000 bit patterns, the finite ones");
+        assert_eq!(
+            longest_fixed, 24,
+            "the scan must reach the bound it asserts"
+        );
+        assert_eq!(longest_scientific, 24, "in each notation");
     }
 
     /// PR #25 round 6, P2: the battery said a string under a private key
@@ -1311,14 +1477,20 @@ mod parser_message_tests {
     /// key, through both entry points:
     ///
     /// - `Number` (under `arbitrary_precision`): the string is parsed as a
-    ///   number. A non-number is `invalid number`, an empty one `EOF`.
-    /// - `RawValue` (under `raw_value`): the string is REPARSED as JSON. Text
-    ///   that is not JSON fails with one of serde's fixed syntax phrases
-    ///   (`expected value`, `EOF while parsing a value`, `trailing
-    ///   characters`, `trailing comma`, …); JSON text is accepted; and an
-    ///   inner document carrying the OTHER private key behaves as if it were
-    ///   the outer one — so an inner scalar may be echoed, as a bounded
-    ///   literal, never as the string that contained it.
+    ///   number. A malformed one is `invalid number` (`abc`, `1x`, `01`); an
+    ///   INCOMPLETE one ends in `EOF` (`1e`, `-`, `1e+`); an empty one is
+    ///   `EOF` at column 0. (Round 8, P2: this said a non-number is
+    ///   `invalid number` — an incomplete number is not one.)
+    /// - `RawValue` (under `raw_value`): the string is REPARSED as JSON, and
+    ///   the FIRST error wins. Text that is not JSON fails with one of
+    ///   serde's fixed syntax phrases (`expected value`, `EOF while parsing a
+    ///   value`, `trailing characters`, `trailing comma`, `number out of
+    ///   range`, …); JSON text is accepted; and an inner document carrying a
+    ///   private key behaves as if it were the outer one — its type error is
+    ///   raised BEFORE trailing garbage is reached, so `{"…RawValue":42} x`
+    ///   is ``invalid type: integer `42`, …`` although it is not valid JSON
+    ///   — so an inner scalar may be echoed, as a bounded literal, never as
+    ///   the string that contained it.
     /// - a number TOKEN under an inner `Number` key is echoed as serde met
     ///   it: an integer that fits u64 or i64 WITH ITS DIGITS (at most 20),
     ///   every other number as the category `number`. (Round 7, P2: this
@@ -1339,6 +1511,14 @@ mod parser_message_tests {
             /// It parses unless the `Number` key is active too; then it fails
             /// with `invalid type: boolean `<literal>`, …` (an inner echo).
             FailsIfNumber(&'a str),
+            /// It parses unless the `RawValue` key is active; then the inner
+            /// document's type error on this INTEGER literal is raised —
+            /// before any trailing garbage in the string is reached.
+            FailsIfRawValue(&'a str),
+            /// It fails with exactly this message unless the `Number` key is
+            /// active too; then it parses (`arbitrary_precision` keeps an
+            /// overflowing number as a number).
+            FailsUnlessNumber(&'a str),
             /// A number TOKEN under an inner `Number` key, reached through the
             /// outer `RawValue` key — so the outer key must be active for
             /// anything to happen at all.
@@ -1373,7 +1553,7 @@ mod parser_message_tests {
         // a string whose text is itself a document carrying the OTHER private key
         let inner = r#""{\"$serde_json::private::Number\":true}""#;
         let four_thousand = "1".repeat(4_000);
-        let cases: [(&str, String, When); 34] = [
+        let cases: [(&str, String, When); 40] = [
             (
                 NUMBER,
                 "\"abc\"".into(),
@@ -1440,6 +1620,44 @@ mod parser_message_tests {
             (RAW, "\"{\\\"a\\\":1}\"".into(), When::Parses),
             (RAW, "\"[1,2]\"".into(), When::Parses),
             (RAW, inner.into(), When::FailsIfNumber("true")),
+            // incomplete numbers end in EOF; a malformed one is `invalid
+            // number` (round 8, P2: "a non-number is `invalid number`" was
+            // not exact)
+            (
+                NUMBER,
+                "\"1e\"".into(),
+                When::Fails("EOF while parsing a value at line 1 column 2"),
+            ),
+            (
+                NUMBER,
+                "\"-\"".into(),
+                When::Fails("EOF while parsing a value at line 1 column 1"),
+            ),
+            (
+                NUMBER,
+                "\"1x\"".into(),
+                When::Fails("invalid number at line 1 column 2"),
+            ),
+            // the FIRST error wins: the inner type error is raised before
+            // the trailing ` x` — which makes the text invalid JSON — is
+            // reached
+            (
+                RAW,
+                "\"{\\\"$serde_json::private::RawValue\\\":42} x\"".into(),
+                When::FailsIfRawValue("42"),
+            ),
+            // an overflow is out of range — unless BOTH keys are on, when
+            // `arbitrary_precision` keeps `1e999` as a number and it parses
+            (
+                RAW,
+                "\"1e999\"".into(),
+                When::FailsUnlessNumber("number out of range at line 1 column 5"),
+            ),
+            (
+                RAW,
+                "\"1 true\"".into(),
+                When::Fails("trailing characters at line 1 column 3"),
+            ),
             // three levels down: each level reparses the one it holds
             (RAW, as_string(doc_at(3, "\"zzz\"")), When::Parses),
             (
@@ -1598,6 +1816,14 @@ mod parser_message_tests {
                             !key_active || !active.number,
                             "{label}: parsed, but an inner echo was expected (keys active: {active:?})"
                         ),
+                        When::FailsIfRawValue(_) => assert!(
+                            !key_active || !active.raw_value,
+                            "{label}: parsed, but an inner echo was expected (keys active: {active:?})"
+                        ),
+                        When::FailsUnlessNumber(_) => assert!(
+                            !key_active || active.number,
+                            "{label}: parsed, but an error was expected (keys active: {active:?})"
+                        ),
                         When::NumberToken { raw_only, .. } => assert!(
                             !key_active || (raw_only.is_none() && !active.number),
                             "{label}: parsed, but a failure was expected (keys active: {active:?})"
@@ -1615,6 +1841,13 @@ mod parser_message_tests {
                         "invalid type: boolean `{literal}`, expected string containing a number at line 1 column 36"
                     ),
                     When::FailsIfNumber(_) => panic!("{label}: expected a parse, got {raw}"),
+                    When::FailsIfRawValue(literal) if active.raw_value => format!(
+                        "invalid type: integer `{literal}`, expected raw value at line 1 column {}",
+                        2 + RAW.len() + 2 + literal.len()
+                    ),
+                    When::FailsIfRawValue(_) => panic!("{label}: expected a parse, got {raw}"),
+                    When::FailsUnlessNumber(message) if !active.number => message.to_string(),
+                    When::FailsUnlessNumber(_) => panic!("{label}: expected a parse, got {raw}"),
                     When::NumberToken {
                         token,
                         integer,

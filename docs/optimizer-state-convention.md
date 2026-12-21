@@ -247,18 +247,23 @@ Do not reason about *when* a value comes through unchanged: identity is
   length: `xxxx... (100000 bytes)`.
 - **An excerpt cannot identify which oversized value it came from.** Two
   different 100 KB declared hashes that share their first 64 bytes render
-  to the *same* `expected` field. Its size depends on what those 64 kept
-  bytes are. The cut is backed up to a character boundary when byte 64
-  splits one, so 61 to 64 bytes are kept and fewer kept bytes render fewer:
-  100,000 three-byte characters followed by one ASCII byte keep 21 whole
-  characters — 63 bytes — and render 81. 82 is the case of 64 kept bytes,
-  none needing an escape — ASCII, or printable multi-byte text such as `é`
-  (50,000 of them are the 100 KB value); 146 when each is an
-  apostrophe (`'` → `\'`) or NUL (`\0`); 338 for U+0001 (`\u{1}`, five
-  bytes); 402 for U+001F (`\u{1f}`, six bytes). In general a truncated
-  excerpt is at most `64 × 6` bytes of escapes plus its length stamp
-  (`... (N bytes)`, 13–32 bytes). Compare against the raw value you
-  already hold; show the excerpt to a human.
+  to the *same* `expected` field. Its size is the ESCAPED length of the kept
+  prefix plus the stamp `... (N bytes)` (13–32 bytes), and an escape costs
+  more than the byte it replaces. The cut is backed up to a character
+  boundary when byte 64 splits one, so 61 to 64 bytes are kept. Among
+  prefixes that need no escape — and with the same stamp — fewer kept
+  bytes do render fewer: 64 plain bytes render 82 (ASCII, or printable
+  multi-byte text such as `é`; 50,000 of them are the 100 KB value), and
+  33,333 three-byte characters followed by one ASCII byte (100,000 bytes)
+  keep 21 whole characters, 63 bytes, and render 81. But 63 bytes of
+  U+001F followed by a split three-byte character keep FEWER bytes and
+  render 396. Per class of kept byte: 146 when each is an apostrophe
+  (`'` → `\'`) or NUL (`\0`); 338 for U+0001 (`\u{1}`, five bytes); 402 for
+  U+001F (`\u{1f}`, six bytes). In general a truncated excerpt is at most
+  `64 × 6` bytes of escapes plus its stamp. Compare against the raw value
+  you already hold; show the excerpt to a human. (PR #25 round 8, P2: this
+  said "fewer kept bytes render fewer" without the no-escape condition, and
+  "100,000 three-byte characters" where 33,333 of them are 100,000 bytes.)
 - **Parser messages are not excerpts.** serde's syntax errors are a fixed
   phrase plus a line and column, and are kept whole, because the position is
   the only actionable part. (PR #25 round 3: excerpting one doubled serde's
@@ -267,38 +272,56 @@ Do not reason about *when* a value comes through unchanged: identity is
   echoed in exactly one kind of place: a document carrying one of serde's
   private keys, which have a meaning only under a feature this crate does
   not enable but a downstream crate can unify in —
-  `$serde_json::private::Number` (`arbitrary_precision`: an integer or a
-  boolean) and `$serde_json::private::RawValue` (`raw_value`: a float, an
-  integer or a boolean). Each echo is ONE scalar literal, bounded by serde's
-  own formatting rather than by the input: an integer within u64/i64 (at
-  most 20 digits), a boolean, or an f64 in shortest form with an exponent
-  (24 bytes at most: a sign, seventeen significant digits and their point,
-  a five-character exponent). A string value is never echoed as a string:
-  under `arbitrary_precision` the `Number` key's string is parsed as a
-  number, and
-  under `raw_value` the `RawValue` key's string is reparsed as JSON (text
-  that is not JSON is a fixed phrase; an inner document carrying the other
-  key behaves as the outer one, so an inner scalar may be echoed — as a
-  bounded literal). Only the first key of an object is examined, at any
-  depth. A `RawValue` string may nest the `RawValue` key; each level escapes
-  the one inside it, so the size nearly doubles per level and a 100 MB header
-  holds fewer than 25. A number token under an inner `Number` key is
-  echoed as serde met it: an integer within u64/i64 WITH its digits, every
-  other number as the category `number`. (PR #25 round 7, P2: this said
-  "never its digits", on the strength of one oversized token.) A TYPED
-  target would instead echo a string given where a number is expected, in
-  full — the reason the header is not read into one. The sampled battery —
-  37 malformed documents (asserted invalid in every feature configuration)
-  plus both keys with twenty values each, through both entry points, under
-  four feature configurations — is evidence for this, not a proof. The
-  longest message on record is 105 bytes: a 20-digit integer after 100,000
-  bytes of leading whitespace, at column 100,052. The
-  longest a header under the 100 MB cap can produce is 116 bytes:
-  `invalid type: integer `<20 digits>`, expected string containing a number
-  at line <9 digits> column <9 digits>` — 78 fixed bytes, a literal of at
-  most 20 digits, and a line and a column of at most 9 digits each (a
-  document of 100,000,000 bytes has at most 100,000,001 lines, and
-  columns). (Round 7, P3: this said 101.)
+  `$serde_json::private::Number` (`arbitrary_precision`) and
+  `$serde_json::private::RawValue` (`raw_value`). Each echo is ONE scalar
+  literal or a category, bounded by serde's own formatting rather than by
+  the input. Under either key an integer within u64/i64 is echoed WITH its
+  digits (at most 20) and a boolean as a literal; `null`, a sequence and a
+  map are categories. Under `arbitrary_precision` every other number — a
+  negative zero, an exponent form, a float, an out-of-range integer — is
+  the category `number`. Under `raw_value` ALONE a number that is not such
+  an integer but parses as a finite f64 is echoed in serde's shortest form:
+  fixed notation for magnitudes from `1e-5` up to below `1e16` (`1.5`,
+  `100.0`, `-0.000011133103624439069`), scientific outside them (`1e-6`,
+  `1e+16`, `1.7976931348623157e+308`) — checked on both sides of each
+  boundary and on every value of the test's scan; a literal is at most 24
+  bytes in either form, and a
+  number that overflows f64 is `number out of range` before any type check
+  (308 nines parse, 309 do not). With BOTH keys on it parses instead —
+  `arbitrary_precision` keeps the overflow as a number. (PR #25 rounds 7
+  and 8: this said "23 bytes", then "with an exponent".) A string value is
+  never echoed as a string. Under `arbitrary_precision` the `Number` key's string is
+  parsed as a number: a malformed one is `invalid number`, an INCOMPLETE
+  one ends in `EOF` (`"1e"`, `"-"`), an empty one is `EOF` at column 0.
+  Under `raw_value` the `RawValue` key's string is reparsed as JSON, and
+  the FIRST error wins: text that is not JSON fails with a fixed phrase (a
+  syntax phrase, `number out of range`, `invalid number`); an inner
+  document carrying a private key behaves as the outer one, and its type
+  error is raised before trailing garbage is reached — a string holding
+  `{"…RawValue":42} x` gives ``invalid type: integer `42`, …`` although it
+  is not valid JSON — so an inner scalar may be echoed, as a bounded
+  literal, never as the string that contained it. Only the first key of an
+  object is examined, at any depth. A `RawValue` string may nest the
+  `RawValue` key; each level escapes the one inside it, so the size nearly
+  doubles per level and a 100 MB header holds fewer than 25. (PR #25 round
+  7, P2: "never its digits"; round 8, P2: "a non-number is `invalid
+  number`", and the precedence unstated.) A TYPED target would instead
+  echo a string given where a number is expected, in full — the reason the
+  header is not read into one. The sampled battery — 37 malformed
+  documents (asserted invalid in every feature configuration) plus both
+  keys with twenty values each, through both entry points, under four
+  feature configurations — is evidence for this, not a proof. The longest
+  message a header under the 100 MB cap can produce is 114 bytes:
+  `invalid type: integer `<20 digits>`, expected string containing a
+  number at line <8 digits> column <8 digits>` — 78 fixed bytes, a literal
+  of at most 20 digits, and position digits summing to at most 16, because
+  serde_json (1.0.154) counts the line and the column in bytes of the
+  input, `line − 1 + column ≤ input length`: a 9-digit line leaves the
+  other at most one. Eight and eight is attainable — and is built in the
+  test, as is the float shape's 108. The 105-byte sample of round 7 (the
+  same integer after 100,000 bytes of leading whitespace, at column
+  100,052) is pinned beside it. (Round 7, P3: this said 101. Round 8, P2:
+  116 and 110.)
   A control-character escape and a cap on the **rendered** size (256 bytes,
   the whole field: head, tail and length stamp) remain as a last-resort
   backstop. Should it ever trip, the cut keeps the tail — `<head> ...
