@@ -131,12 +131,14 @@ pub fn bounded_excerpt(text: &str) -> String {
 ///   ``invalid type: number, …``;
 /// - under `raw_value` ALONE a number that is not such an integer but PARSES
 ///   as a finite f64 — a float, or an integer beyond u64 and i64 — is echoed
-///   in serde's shortest form: FIXED notation for magnitudes from `1e-5` up
-///   to below `1e16` (`` `1.5` ``, `` `100.0` ``,
-///   `` `-0.000011133103624439069` ``), SCIENTIFIC outside them (`` `1e-6` ``,
-///   `` `1e+16` ``, `` `1.7976931348623157e+308` ``) — checked on both sides
-///   of each boundary and on every value of the test's scan. The literal is
-///   at most 24 bytes in EITHER form. A number that overflows f64 is `number out of range` before any
+///   in serde's shortest form: FIXED notation for zero and for magnitudes
+///   from `1e-5` up to below `1e16` (`` `1.5` ``, `` `100.0` ``,
+///   `` `-0.000011133103624439069` ``, `` `0.0` ``), SCIENTIFIC outside
+///   them (`` `1e-6` ``, `` `1e+16` ``,
+///   `` `1.7976931348623157e+308` ``) — checked on both sides of each
+///   boundary and on every value the test's scan has serde print. The
+///   literal is at most 24 bytes in EITHER form. A number that overflows f64
+///   is `number out of range` before a
 ///   type check: 308 nines parse, 309 do not — with both keys on it parses
 ///   instead, `arbitrary_precision` keeping it as a number. (PR #25 rounds 7
 ///   and 8: this
@@ -153,7 +155,10 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// REPARSES it as JSON, and the FIRST error wins: text that is not JSON
 /// fails with a fixed syntax phrase (`expected value`, `trailing
 /// characters`, `trailing comma`, `EOF while parsing a value`, `number out
-/// of range`, `invalid number`, …), JSON text is accepted, and an inner
+/// of range`, `invalid number`, …); a string that IS JSON is reparsed under
+/// the same feature, range and depth limits as the document itself — nested
+/// 128 deep is `recursion limit exceeded at line 1 column 128` (127 parses),
+/// and valid JSON `1e999` is `number out of range` — and an inner
 /// document carrying a private key behaves as the outer one — its type
 /// error is raised BEFORE trailing garbage is reached (a string holding
 /// `{"…RawValue":42} x` gives ``invalid type: integer `42`, …``, although it
@@ -169,7 +174,8 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// counted in bytes of the input (serde_json 1.0.154: line − 1 + column ≤
 /// input length), so at the 100 MB cap their digits sum to at most 16 — a
 /// 9-digit line leaves the other at most one. Eight and eight is attainable,
-/// and is built in the test, as is the float shape's 108. (PR #25 round 7,
+/// and is built in the test, as is the float shape's bound: 68 fixed bytes +
+/// a literal of at most 24 + the same 16 = 108. (PR #25 round 7,
 /// P3: this said 101, one sample. Round 8, P2: 116 and 110, two 9-digit
 /// coordinates assumed at once.) A spec string of no bounded length adds
 /// only the digits of its line and column.
@@ -725,6 +731,28 @@ mod bounded_excerpt_size_tests {
             format!("{}... ({N} bytes)", "\\u{1f}".repeat(63))
         );
         assert_eq!(bounded_excerpt(&control).len(), 63 * 6 + STAMP);
+        // A setback of TWO: byte 64 is the third byte of a three-byte
+        // character that starts at 62 — the cut backs up two bytes and
+        // keeps 62. And of THREE: byte 64 is the fourth byte of a four-byte
+        // character that starts at 61 — 61 kept. (Round 9, P3: with only the
+        // one-byte setback pinned, a renderer that backs up three bytes
+        // whenever the byte before the cut is a continuation byte — right
+        // for setbacks of one and three — passed every test, and so did one
+        // that mis-stamps a two-byte setback.)
+        let split2 = format!("{}漢{}", "x".repeat(62), "y".repeat(N - 65));
+        assert_eq!(split2.len(), N);
+        assert_eq!(
+            bounded_excerpt(&split2),
+            format!("{}... ({N} bytes)", "x".repeat(62))
+        );
+        assert_eq!(bounded_excerpt(&split2).len(), 62 + STAMP);
+        let split3 = format!("{}\u{1D11E}{}", "x".repeat(61), "y".repeat(N - 65));
+        assert_eq!(split3.len(), N);
+        assert_eq!(
+            bounded_excerpt(&split3),
+            format!("{}... ({N} bytes)", "x".repeat(61))
+        );
+        assert_eq!(bounded_excerpt(&split3).len(), 61 + STAMP);
         assert_eq!(
             bounded_excerpt(&'\''.to_string().repeat(N)).len(),
             64 * 2 + STAMP,
@@ -1193,15 +1221,18 @@ mod parser_message_tests {
     /// within u64/i64 is the category `number`. With `raw_value` ALONE a
     /// number that is not such an integer but parses as a finite f64 — a
     /// float, or an integer beyond range — is echoed in serde's shortest
-    /// form: FIXED notation for magnitudes from `1e-5` up to below `1e16`
-    /// (`1.5`, `100.0`, `-0.000011133103624439069`), SCIENTIFIC outside them
-    /// (`1e-6`, `1e+16`, `5e-324`, `1.7976931348623157e+308`) — checked on
-    /// both sides of each boundary and on every value of the scan. The
-    /// literal is at most 24 bytes in EITHER form. A number that overflows f64 is `number out
-    /// of range` before any type check: 308 nines parse, 309 do not. That
-    /// is not Rust's `Display`, which never uses an exponent and would print
-    /// 309 digits for `f64::MAX`. (Round 7 said "WITH an exponent"; round 8,
-    /// P2: `1e2` echoes `100.0`.)
+    /// form: FIXED notation for zero and for magnitudes from `1e-5` up to
+    /// below `1e16` (`1.5`, `100.0`, `-0.000011133103624439069`, `0.0`),
+    /// SCIENTIFIC outside them (`1e-6`, `1e+16`, `5e-324`,
+    /// `1.7976931348623157e+308`) — checked on both sides of each boundary
+    /// and on every value serde prints in the scan, classifying the value
+    /// PRINTED, recovered from its literal, never the sample: the default
+    /// float parsing is not correctly rounded (round 9, P2). The literal is
+    /// at most 24 bytes in EITHER form. A number that overflows f64 is
+    /// `number out of range` before any type check: 308 nines parse, 309 do
+    /// not. That is not Rust's `Display`, which never uses an exponent and
+    /// would print 309 digits for `f64::MAX`. (Round 7 said "WITH an
+    /// exponent"; round 8, P2: `1e2` echoes `100.0`.)
     ///
     /// The scan is the witness for the maximum: 200,000 bit patterns from a
     /// fixed seed, of which 199,904 are finite and rendered — 96 are not
@@ -1364,6 +1395,7 @@ mod parser_message_tests {
             ("1.0000001e16", "1.0000001e+16"),
             ("1e21", "1e+21"),
             ("1e-5", "0.00001"),
+            ("1e-999", "0.0"),
             ("1e-6", "1e-6"),
             ("9.9999999e-5", "0.000099999999"),
             ("9.999999e-6", "9.999999e-6"),
@@ -1377,6 +1409,7 @@ mod parser_message_tests {
             ("18446744073709551616", "1.8446744073709552e+19"),
             ("-9223372036854775809", "-9.223372036854776e+18"),
             ("-0", "-0.0"),
+            ("-1e-999", "-0.0"),
             ("0.0", "0.0"),
         ] {
             let want = format!(
@@ -1439,17 +1472,19 @@ mod parser_message_tests {
                 "{token} -> {raw}"
             );
             let literal = &raw[PREFIX.len()..raw.len() - suffix.len()];
-            assert!(
-                literal.parse::<f64>().is_ok_and(f64::is_finite),
-                "{token} -> {literal}"
-            );
             assert!(literal.len() <= 24, "{token} -> {literal}");
-            // which notation: FIXED for magnitudes from 1e-5 up to below
-            // 1e16 (and for zero), SCIENTIFIC outside them — on both sides
-            // of each boundary in the fixtures above, and here on every
-            // value of the scan
-            let magnitude = f.abs();
-            let fixed = f == 0.0 || (1e-5..1e16).contains(&magnitude);
+            // Which notation is a property of the value serde PRINTED — and
+            // that is not always the sample `f`: the default float parsing
+            // is not correctly rounded, so it may differ from `f` by a ulp
+            // (round 9, P2: `9.999999999999999e-6` is printed as `0.00001`).
+            // The literal is the shortest form of the printed value, so
+            // parsing it back recovers exactly that value. Classify it.
+            let printed: f64 = literal.parse().expect("a finite literal");
+            assert!(printed.is_finite(), "{token} -> {literal}");
+            // FIXED for zero and for magnitudes from 1e-5 up to below 1e16,
+            // SCIENTIFIC outside them — on both sides of each boundary in
+            // the fixtures above, and here on every value printed
+            let fixed = printed == 0.0 || (1e-5..1e16).contains(&printed.abs());
             assert_eq!(
                 !literal.contains('e'),
                 fixed,
@@ -1468,6 +1503,35 @@ mod parser_message_tests {
             "the scan must reach the bound it asserts"
         );
         assert_eq!(longest_scientific, 24, "in each notation");
+
+        // The adjacent value: the sample and the printed value fall on
+        // OPPOSITE sides of the 1e-5 boundary under the default build.
+        // Classifying the sample fails here; classifying the printed value
+        // holds under either build. Measured on serde_json 1.0.154.
+        let adjacent = "9.999999999999999e-6";
+        let below = f64::from_bits(1e-5f64.to_bits() - 1);
+        assert_eq!(adjacent.parse::<f64>(), Ok(below));
+        let suffix = format!(
+            "`, expected raw value at line 1 column {}",
+            column_after(RAW, adjacent)
+        );
+        let message = keyed(RAW, adjacent).expect("the adjacent value parses");
+        let literal = &message[PREFIX.len()..message.len() - suffix.len()];
+        let printed: f64 = literal.parse().unwrap();
+        // serde's own f64 target parses the very value it prints here
+        assert_eq!(serde_json::from_str::<f64>(adjacent).ok(), Some(printed));
+        assert_eq!(
+            !literal.contains('e'),
+            printed == 0.0 || (1e-5..1e16).contains(&printed.abs()),
+            "{adjacent} -> {literal}: notation"
+        );
+        if serde_json::from_str::<f64>(adjacent).ok() == Some(below) {
+            // correctly rounded (`float_roundtrip` unified in)
+            assert_eq!((literal, printed), (adjacent, below));
+        } else {
+            // the default: one ulp high, and printed as that value
+            assert_eq!((literal, printed), ("0.00001", 1e-5));
+        }
     }
 
     /// PR #25 round 6, P2: the battery said a string under a private key
@@ -1485,7 +1549,9 @@ mod parser_message_tests {
     ///   the FIRST error wins. Text that is not JSON fails with one of
     ///   serde's fixed syntax phrases (`expected value`, `EOF while parsing a
     ///   value`, `trailing characters`, `trailing comma`, `number out of
-    ///   range`, …); JSON text is accepted; and an inner document carrying a
+    ///   range`, …); a string that IS JSON is reparsed under the same
+    ///   feature, range and depth limits as the document itself (127 levels
+    ///   of nesting parse, 128 do not); and an inner document carrying a
     ///   private key behaves as if it were the outer one — its type error is
     ///   raised BEFORE trailing garbage is reached, so `{"…RawValue":42} x`
     ///   is ``invalid type: integer `42`, …`` although it is not valid JSON
@@ -1515,6 +1581,10 @@ mod parser_message_tests {
             /// document's type error on this INTEGER literal is raised —
             /// before any trailing garbage in the string is reached.
             FailsIfRawValue(&'a str),
+            /// It parses unless the `RawValue` key is active; then the inner
+            /// document is reparsed under serde's own limits and fails with
+            /// exactly this message.
+            FailsIfRawValueMessage(&'a str),
             /// It fails with exactly this message unless the `Number` key is
             /// active too; then it parses (`arbitrary_precision` keeps an
             /// overflowing number as a number).
@@ -1553,7 +1623,7 @@ mod parser_message_tests {
         // a string whose text is itself a document carrying the OTHER private key
         let inner = r#""{\"$serde_json::private::Number\":true}""#;
         let four_thousand = "1".repeat(4_000);
-        let cases: [(&str, String, When); 40] = [
+        let cases: [(&str, String, When); 42] = [
             (
                 NUMBER,
                 "\"abc\"".into(),
@@ -1787,6 +1857,18 @@ mod parser_message_tests {
                     raw_only: Some("expected `,` or `}` at line 1 column {column}"),
                 },
             ),
+            // a string that IS JSON is reparsed under serde's own limits:
+            // 127 levels of nesting parse, 128 do not
+            (
+                RAW,
+                format!("\"{}0{}\"", "[".repeat(127), "]".repeat(127)),
+                When::Parses,
+            ),
+            (
+                RAW,
+                format!("\"{}0{}\"", "[".repeat(128), "]".repeat(128)),
+                When::FailsIfRawValueMessage("recursion limit exceeded at line 1 column 128"),
+            ),
         ];
         let active = active_keys();
         for (key, value, expected) in &cases {
@@ -1820,6 +1902,10 @@ mod parser_message_tests {
                             !key_active || !active.raw_value,
                             "{label}: parsed, but an inner echo was expected (keys active: {active:?})"
                         ),
+                        When::FailsIfRawValueMessage(_) => assert!(
+                            !key_active || !active.raw_value,
+                            "{label}: parsed, but an error was expected (keys active: {active:?})"
+                        ),
                         When::FailsUnlessNumber(_) => assert!(
                             !key_active || active.number,
                             "{label}: parsed, but an error was expected (keys active: {active:?})"
@@ -1846,6 +1932,12 @@ mod parser_message_tests {
                         2 + RAW.len() + 2 + literal.len()
                     ),
                     When::FailsIfRawValue(_) => panic!("{label}: expected a parse, got {raw}"),
+                    When::FailsIfRawValueMessage(message) if active.raw_value => {
+                        message.to_string()
+                    }
+                    When::FailsIfRawValueMessage(_) => {
+                        panic!("{label}: expected a parse, got {raw}")
+                    }
                     When::FailsUnlessNumber(message) if !active.number => message.to_string(),
                     When::FailsUnlessNumber(_) => panic!("{label}: expected a parse, got {raw}"),
                     When::NumberToken {

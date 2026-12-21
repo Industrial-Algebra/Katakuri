@@ -1644,12 +1644,14 @@ fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
     // at the very most: a 20-digit integer, and position digits summing to
     // at most 16 (serde_json counts the line and the column in input bytes;
     // the longest sample before that bound was built was 105) — so this
-    // control is GREEN on the baseline
-    // and is a GUARD, not a RED test. It exists because the typed-target
-    // path (`deny_unknown_fields`) DOES echo input (1,000,055 bytes for a
-    // 1 MB key): if the header ever moves to a typed struct, this test is
-    // what turns red. `HeaderParse.detail` is bounded at the producer so
-    // that day changes nothing.
+    // control is GREEN on the baseline and is a GUARD, not a RED test. It is
+    // a guard on the FINAL SIZE, not a detector of the parse target: the
+    // typed-target path (`deny_unknown_fields`) DOES echo input (a 100,054
+    // byte error for a 100 KB key), and because `HeaderParse.detail` is
+    // bounded at the producer that error still renders within 256 bytes — so
+    // this test stays green on a typed struct too. It turns red only when
+    // that bound is bypassed as well, which is all it can see. (PR #25 round
+    // 9, P2: this said a move to a typed struct is what would turn it red.)
     let spec = spec(2, &[3], "relu");
     let garbage = "g".repeat(100_000);
     let header_bytes = format!("{{\"{garbage}\"}}").into_bytes();
@@ -1802,19 +1804,25 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
         OptimizerStateError::Checkpoint(KatakuriError::CheckpointIo { .. })
     ));
     assert_bounded(&io);
-    // A directory with regular_file_only → CheckpointNotRegularFile. Use the
-    // OVERSIZED path here too: that producer (the post-open re-check) is a
-    // separate site from `io_error`, and a short-path assertion leaves a
-    // reverted bound there invisible (PR #25 round-2 mutation M5).
+    // A directory with regular_file_only → CheckpointNotRegularFile, on a
+    // path longer than the cap, so that variant's rendering is checked on
+    // an oversized path too.
     //
-    // The two NotRegularFile producers need a path that EXISTS and is not a
-    // regular file — an oversized DIRECTORY. It is caught by the pre-open
-    // `ensure_regular_file` (symlink_metadata sees a dir) → NotRegularFile
-    // with the oversized path rendered.
+    // Which producer that reaches: the PRE-OPEN `ensure_regular_file`
+    // (`symlink_metadata` sees a directory) — and no other. The post-open
+    // re-check (the TOCTOU branch in `src/checkpoint.rs`) is a separate site
+    // that is reached only by winning a race; this test does not reach it
+    // and does not assert it — reverting the bound there leaves every test
+    // green. (PR #25 round 9, P2: this said the oversized directory covered
+    // that producer.)
     //
     // A path COMPONENT is capped by the OS (NAME_MAX = 255 on Linux), so a
-    // 100 KB directory is built from many short components instead — the
-    // reviewer's `./././…` shape, which is legal at any total length.
+    // long directory path is built from many short components (`./././…`).
+    // The TOTAL is capped too (PATH_MAX = 4096): 1,200 of them on top of
+    // the temporary directory make about 2.5 KB — above the cap, and under
+    // PATH_MAX. The same construction at 100 KB fails `symlink_metadata`
+    // with ENAMETOOLONG before any policy check runs, so a 100 KB DIRECTORY
+    // cannot be had.
     let policy = strict_policy();
     let mut long_dir = dir.clone();
     for _ in 0..1_200 {
@@ -1831,12 +1839,13 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
         OptimizerStateError::Checkpoint(KatakuriError::CheckpointNotRegularFile { .. })
     ));
     assert_bounded(&nrf);
-    // The post-open re-check site is reached when the pre-open check PASSES
-    // and the opened descriptor is not a file — only by a race, or (here,
-    // deterministically) never from a plain directory. It shares
-    // `path_excerpt` with the pre-open site, so the bound above covers the
-    // producer; the site itself is asserted by unit test
-    // `path_excerpt_*` plus the short-path `symlinks_reject_…`.
+    // The post-open re-check is reached when the pre-open check PASSES and
+    // the opened descriptor is not a file — only by winning that race. It is
+    // asserted nowhere: not here (see above), and not by
+    // `symlinks_reject_under_the_regular_file_policy` in `tests/checkpoint.rs`
+    // (that is the pre-open check again, on a short path). What IS asserted
+    // is the helper both sites share, `path_excerpt` (`path_excerpt_*`), and
+    // the pre-open site on an oversized path, above.
 }
 
 /// PR #25 round 4, P1: a path made of stray continuation bytes (invalid

@@ -263,7 +263,8 @@ Do not reason about *when* a value comes through unchanged: identity is
   `64 × 6` bytes of escapes plus its stamp. Compare against the raw value
   you already hold; show the excerpt to a human. (PR #25 round 8, P2: this
   said "fewer kept bytes render fewer" without the no-escape condition, and
-  "100,000 three-byte characters" where 33,333 of them are 100,000 bytes.)
+  "100,000 three-byte characters" where 33,333 of them plus one ASCII
+  byte are 100,000 bytes.)
 - **Parser messages are not excerpts.** serde's syntax errors are a fixed
   phrase plus a line and column, and are kept whole, because the position is
   the only actionable part. (PR #25 round 3: excerpting one doubled serde's
@@ -281,11 +282,13 @@ Do not reason about *when* a value comes through unchanged: identity is
   negative zero, an exponent form, a float, an out-of-range integer — is
   the category `number`. Under `raw_value` ALONE a number that is not such
   an integer but parses as a finite f64 is echoed in serde's shortest form:
-  fixed notation for magnitudes from `1e-5` up to below `1e16` (`1.5`,
-  `100.0`, `-0.000011133103624439069`), scientific outside them (`1e-6`,
-  `1e+16`, `1.7976931348623157e+308`) — checked on both sides of each
-  boundary and on every value of the test's scan; a literal is at most 24
-  bytes in either form, and a
+  fixed notation for zero and for magnitudes from `1e-5` up to below
+  `1e16` (`1.5`, `100.0`, `-0.000011133103624439069`, `0.0`), scientific
+  outside them (`1e-6`, `1e+16`, `1.7976931348623157e+308`) — checked on
+  both sides of each boundary and on every value serde prints in the test's
+  scan, classifying the value printed (recovered from its literal), not the
+  sampled one, since the default float parsing is not correctly rounded; a
+  literal is at most 24 bytes in either form, and a
   number that overflows f64 is `number out of range` before any type check
   (308 nines parse, 309 do not). With BOTH keys on it parses instead —
   `arbitrary_precision` keeps the overflow as a number. (PR #25 rounds 7
@@ -295,7 +298,11 @@ Do not reason about *when* a value comes through unchanged: identity is
   one ends in `EOF` (`"1e"`, `"-"`), an empty one is `EOF` at column 0.
   Under `raw_value` the `RawValue` key's string is reparsed as JSON, and
   the FIRST error wins: text that is not JSON fails with a fixed phrase (a
-  syntax phrase, `number out of range`, `invalid number`); an inner
+  syntax phrase, `number out of range`, `invalid number`); a string that IS
+  JSON is reparsed under the same feature, range and depth limits as the
+  document itself — nested 128 deep is `recursion limit exceeded at line 1
+  column 128` (127 parses), and valid JSON `1e999` is `number out of
+  range`; an inner
   document carrying a private key behaves as the outer one, and its type
   error is raised before trailing garbage is reached — a string holding
   `{"…RawValue":42} x` gives ``invalid type: integer `42`, …`` although it
@@ -312,8 +319,8 @@ Do not reason about *when* a value comes through unchanged: identity is
   keys with twenty values each, through both entry points, under four
   feature configurations — is evidence for this, not a proof. The longest
   message a header under the 100 MB cap can produce is 114 bytes:
-  `invalid type: integer `<20 digits>`, expected string containing a
-  number at line <8 digits> column <8 digits>` — 78 fixed bytes, a literal
+  ``invalid type: integer `<20 digits>`, expected string containing a
+  number at line <8 digits> column <8 digits>`` — 78 fixed bytes, a literal
   of at most 20 digits, and position digits summing to at most 16, because
   serde_json (1.0.154) counts the line and the column in bytes of the
   input, `line − 1 + column ≤ input length`: a 9-digit line leaves the
