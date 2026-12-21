@@ -1131,6 +1131,8 @@ fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
 /// `!expected.starts_with(&actual)` survived every test — a declared digest
 /// of the CORRECT hash plus a suffix was accepted. The comparison is of the
 /// whole string; pin it for both hashes, with the payload on either side.
+/// Round 5, P3: `trim()` and `eq_ignore_ascii_case` mutants survived too —
+/// surrounding whitespace and the same digest in another case are added.
 #[test]
 fn r4_declared_hash_having_the_correct_digest_as_a_prefix_is_rejected() {
     let spec_ = spec(2, &[3], "relu");
@@ -1149,15 +1151,42 @@ fn r4_declared_hash_having_the_correct_digest_as_a_prefix_is_rejected() {
     assert_eq!(schema.len(), 64, "{schema}");
     assert_eq!(model.len(), 64, "{model}");
 
+    // The rendering is the bounded excerpt of the declaration: its first 64
+    // bytes, escaped, then the true length when cut.
+    fn rendered(declared: &str) -> String {
+        katakuri::error::bounded_excerpt(declared)
+    }
+
     for (key, good) in [(META_SCHEMA_HASH, &schema), (META_MODEL_HASH, &model)] {
-        for declared in [format!("{good}x"), format!("x{good}")] {
+        // A case-insensitive comparison differs from an exact one only when
+        // the digest has a letter in it; one without has probability
+        // (10/16)^64 ≈ 6e-14.
+        let upper = good.to_ascii_uppercase();
+        assert_ne!(
+            upper, *good,
+            "this digest has no letter whose case could change"
+        );
+        let declarations = [
+            // round 4: the correct digest plus one character, on either side
+            format!("{good}x"),
+            format!("x{good}"),
+            // round 5, P3: surrounding whitespace, and the same length in
+            // another case — `trim()` and `eq_ignore_ascii_case` mutants
+            format!(" {good}"),
+            format!("{good} "),
+            format!("{good}\n"),
+            format!("\t{good}\r"),
+            upper,
+        ];
+        assert_eq!(declarations.len(), 7);
+        for declared in &declarations {
             let bytes = CheckpointBuilder::new(spec_.clone())
-                .set_meta(key, &declared)
+                .set_meta(key, declared)
                 .build();
             let error = match load(&bytes, "r4-prefix-hash", &strict_policy()) {
                 Err(e) => e,
                 Ok(ok) => panic!(
-                    "{key}: ACCEPTED a declaration of the correct digest plus one character: {ok:?}"
+                    "{key}: ACCEPTED a declaration that is not exactly the digest: {declared:?} -> {ok:?}"
                 ),
             };
             let (expected, actual) = match &error {
@@ -1165,13 +1194,8 @@ fn r4_declared_hash_having_the_correct_digest_as_a_prefix_is_rejected() {
                 | KatakuriError::ModelHashMismatch { expected, actual } => (expected, actual),
                 other => panic!("{key}: {other:?}"),
             };
-            // the FULL declaration is compared; the rendering keeps 64 bytes and
-            // stamps the declaration's true length (65)
-            assert_eq!(
-                expected,
-                &format!("{}... (65 bytes)", &declared[..64]),
-                "{key}"
-            );
+            // the FULL declaration is compared, byte for byte
+            assert_eq!(expected, &rendered(declared), "{key}: {declared:?}");
             assert_eq!(actual, good, "{key}: `actual` is this crate's own digest");
         }
     }

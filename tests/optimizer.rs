@@ -1837,7 +1837,8 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
 
 /// PR #25 round 4, P1: a path made of stray continuation bytes (invalid
 /// UTF-8, not a character) through BOTH loaders — the optimizer passthrough
-/// and `load_validated`.
+/// and `load_validated`. Unix-only: it builds a path from raw bytes.
+#[cfg(unix)]
 #[test]
 fn r4_stray_continuation_path_is_bounded_through_both_loaders() {
     use std::os::unix::ffi::OsStrExt;
@@ -1866,6 +1867,38 @@ fn r4_stray_continuation_path_is_bounded_through_both_loaders() {
             "0x{byte:02x}: {} bytes",
             message.len()
         );
+    }
+}
+
+/// PR #25 round 5, P2: a stray continuation byte AFTER a complete character.
+/// The nominal cut is the stray byte; three backward steps landed inside the
+/// valid character and split it. The reviewer's exact bytes — 😸, `0x80`,
+/// then 63 `x` — through both loaders.
+#[cfg(unix)]
+#[test]
+fn r5_stray_continuation_after_a_valid_character_through_both_loaders() {
+    use std::os::unix::ffi::OsStrExt;
+    let spec = spec(2, &[3], "relu");
+    let mut raw = vec![0xF0, 0x9F, 0x98, 0xB8, 0x80];
+    raw.extend(std::iter::repeat_n(b'x', 63));
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+    let texts = [
+        load_optimizer_state(&path, &strict_policy(), &spec)
+            .expect_err("nonexistent path must fail")
+            .to_string(),
+        katakuri::checkpoint::load_validated(&path, &strict_policy())
+            .expect_err("nonexistent path must fail")
+            .to_string(),
+    ];
+    // The stray byte alone is the kept head; the 😸 lies before the cut.
+    let kept = format!("…\u{FFFD}{}", "x".repeat(63));
+    for text in texts {
+        assert!(text.contains(&format!("{kept} (68 bytes)")), "{text:.200}");
+        assert!(
+            !text.contains("\u{FFFD}\u{FFFD}"),
+            "the valid character was split: {text:.200}"
+        );
+        assert!(text.len() <= MAX_DIAGNOSTIC_BYTES, "{}", text.len());
     }
 }
 

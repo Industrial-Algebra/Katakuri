@@ -247,16 +247,30 @@ Do not reason about *when* a value comes through unchanged: identity is
   length: `xxxx... (100000 bytes)`.
 - **An excerpt cannot identify which oversized value it came from.** Two
   different 100 KB declared hashes that share their first 64 bytes render
-  to the *same* `expected` field — 82 bytes when that prefix is ASCII, 402
-  when every kept byte is a control character needing a `\u{…}` escape.
-  Compare against the raw value you
+  to the *same* `expected` field. Its size depends on what those 64 kept
+  bytes are: 82 when they are unescaped ASCII; 146 when each is an
+  apostrophe (`'` → `\'`) or NUL (`\0`); 338 for U+0001 (`\u{1}`, five
+  bytes); 402 for U+001F (`\u{1f}`, six bytes). In general a truncated
+  excerpt is at most `64 × 6` bytes of escapes plus its length stamp
+  (`... (N bytes)`, 13–32 bytes). Compare against the raw value you
   already hold; show the excerpt to a human.
 - **Parser messages are not excerpts.** serde's syntax errors are a fixed
   phrase plus a line and column, and are kept whole, because the position is
   the only actionable part. (PR #25 round 3: excerpting one doubled serde's
-  own `\u0000` notation and cut away `at line 1 column 3`.) The one input
-  serde ever echoes is a single integer literal, and only under the
-  `arbitrary_precision` feature's private-number path — at most 20 digits.
+  own `\u0000` notation and cut away `at line 1 column 3`.) Input is
+  echoed in exactly one kind of place: a document carrying one of serde's
+  private keys, which have a meaning only under a feature this crate does
+  not enable but a downstream crate can unify in —
+  `$serde_json::private::Number` (`arbitrary_precision`: an integer or a
+  boolean) and `$serde_json::private::RawValue` (`raw_value`: a float, an
+  integer or a boolean). Each echo is ONE scalar literal, bounded by serde's
+  own formatting rather than by the input: an integer within u64/i64 (at
+  most 20 digits), a boolean, or an f64 in shortest form (23 bytes in the
+  longest sample). A string value under either key is not echoed. The
+  sampled battery — 37 malformed documents (asserted invalid in every
+  feature configuration) plus both keys with twenty values each, through
+  both entry points, under four feature configurations — has 101 bytes as
+  its longest message.
   A control-character escape and a cap on the **rendered** size (256 bytes,
   the whole field: head, tail and length stamp) remain as a last-resort
   backstop. Should it ever trip, the cut keeps the tail — `<head> ...

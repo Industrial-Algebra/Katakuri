@@ -254,8 +254,9 @@ impl<'a> SafeTensors<'a> {
             KatakuriError::HeaderParse {
                 // serde's messages are parser output: a fixed phrase plus a
                 // line and column. The only input serde ever echoes is one
-                // integer literal, under `arbitrary_precision`'s private-number
-                // path — bounded. Kept WHOLE (the position is the actionable
+                // scalar literal, through its private `Number` / `RawValue`
+                // keys (under `arbitrary_precision` / `raw_value`) — bounded by
+                // serde's own formatting. Kept WHOLE (the position is the actionable
                 // part), with a control-character escape and a RENDERED-size
                 // cap as a last-resort backstop. PR #25 round 3:
                 // excerpting it here doubled serde's `\u0000` notation and cut

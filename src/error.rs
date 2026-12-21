@@ -112,15 +112,24 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// Largest RENDERED size of a parser message in a diagnostic.
 ///
 /// serde_json's syntax errors are a fixed set of phrases plus a line and
-/// column. They do not echo input text, with one bounded exception: under the
-/// `arbitrary_precision` feature (not enabled by this crate, but a downstream
-/// crate can enable it through feature unification) a document carrying
-/// serde's private `$serde_json::private::Number` key yields
-/// ``invalid type: integer `<n>`, …`` — one integer literal, at most 20
-/// digits. The longest of the 37 messages sampled in the test battery (two
-/// feature configurations) is 81 bytes. The cap is a last-resort backstop —
-/// a cut keeps the tail, where the position is — not a bound any sampled
-/// message reaches; that is evidence, not proof.
+/// column, and they do not echo input. Input is echoed in exactly one kind of
+/// place: a document carrying one of serde's private keys, which have a
+/// meaning only under a feature this crate does not enable but a downstream
+/// crate can unify in. `$serde_json::private::Number` (`arbitrary_precision`)
+/// yields ``invalid type: integer `<n>`…`` or ``… boolean `true`…``;
+/// `$serde_json::private::RawValue` (`raw_value`) yields ``… floating point
+/// `<f>`…`` (or an integer or boolean). Each echo is ONE scalar literal,
+/// bounded by serde's own formatting rather than by the input: an integer
+/// within u64/i64 (at most 20 digits), a boolean, or an f64 in shortest form
+/// (23 bytes in the longest sample). A string value under either key is not
+/// echoed.
+///
+/// The sampled battery — 37 malformed documents, asserted invalid through
+/// both entry points in every feature configuration, plus both private keys
+/// with twenty values each, under four feature configurations — has 101 bytes
+/// as its longest message. The cap is a last-resort backstop — a cut keeps
+/// the tail, where the position is — not a bound any sampled message
+/// reaches; that is evidence, not proof.
 pub(crate) const MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES: usize = 256;
 
 /// Bytes of TAIL kept when a parser message is cut: the tail is where a
@@ -135,7 +144,8 @@ const PARSER_MESSAGE_TAIL_BYTES: usize = 64;
 /// Control characters are still escaped, so the one-line contract holds.
 ///
 /// The cap is on the RENDERED size, and it covers the WHOLE field: a control
-/// character costs six bytes, as `\u{1f}`, and nothing is emitted past
+/// character costs two bytes (`\0`), five (`\u{1}`) or six (`\u{1f}`), and
+/// nothing is emitted past
 /// [`MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES`]. A message that fits is kept
 /// whole and verbatim, including the `at line L column C` tail — the only
 /// actionable part of a parse error. One that does not fit is cut on
@@ -602,6 +612,59 @@ impl std::fmt::Display for NonfiniteKind {
 }
 
 #[cfg(test)]
+mod bounded_excerpt_size_tests {
+    use super::*;
+
+    /// PR #25 round 5, P2: the documented figure was "82 bytes, or 402 for
+    /// control characters". Only unescaped ASCII gives 82; an apostrophe
+    /// needs a two-byte escape, and a control character costs two, five or
+    /// six. Pin the rendered size of a truncated excerpt per class of kept
+    /// byte, so the docs cannot drift from the renderer again.
+    #[test]
+    fn r5_rendered_size_of_a_truncated_excerpt_by_class_of_kept_byte() {
+        const N: usize = 100_000;
+        const STAMP: usize = 18; // `... (100000 bytes)`
+        assert_eq!(
+            bounded_excerpt(&"x".repeat(N)).len(),
+            64 + STAMP,
+            "unescaped ASCII"
+        );
+        assert_eq!(
+            bounded_excerpt(&'\''.to_string().repeat(N)).len(),
+            64 * 2 + STAMP,
+            "`'` → `\\'`"
+        );
+        assert_eq!(
+            bounded_excerpt(&"\u{0}".repeat(N)).len(),
+            64 * 2 + STAMP,
+            "NUL → `\\0`"
+        );
+        assert_eq!(
+            bounded_excerpt(&"\u{1}".repeat(N)).len(),
+            64 * 5 + STAMP,
+            "U+0001 → `\\u{{1}}`"
+        );
+        assert_eq!(
+            bounded_excerpt(&"\u{1f}".repeat(N)).len(),
+            64 * 6 + STAMP,
+            "U+001F → `\\u{{1f}}`"
+        );
+        // Multi-byte and mixed inputs never exceed six bytes per kept byte.
+        for text in [
+            "é".repeat(N / 2),
+            "😸".repeat(N / 4),
+            format!("{}{}", "x".repeat(63), "\u{1f}").repeat(N / 79),
+        ] {
+            let out = bounded_excerpt(&text);
+            assert!(out.len() <= 64 * 6 + STAMP, "{} bytes", out.len());
+        }
+        // The stamp grows with the length's digits: 13 to 32 bytes for a usize.
+        assert_eq!(format!("... ({} bytes)", 0usize).len(), 13);
+        assert_eq!(format!("... ({} bytes)", usize::MAX).len(), 32);
+    }
+}
+
+#[cfg(test)]
 mod parser_message_tests {
     use super::*;
 
@@ -732,16 +795,38 @@ mod parser_message_tests {
         }
     }
 
-    /// EVIDENCE for "the backstop is unreachable through serde", not proof:
-    /// a battery of malformed documents that are invalid under EVERY
-    /// serde_json feature configuration (PR #25 round 4: the first battery
-    /// included out-of-range numbers, which `arbitrary_precision` accepts),
-    /// parsed as `Value` — every message well under the cap, free of control
-    /// characters, and left untouched by `parser_message`.
+    /// EVIDENCE for "the backstop is unreachable through serde", not proof.
+    /// Every sample is recorded exactly once, through BOTH entry points this
+    /// crate uses — `from_slice::<Value>` for the S1 header, `from_str::<Value>`
+    /// for the S5 spec — and the printed count is the number recorded.
+    ///
+    /// Two kinds of sample:
+    ///
+    /// - 36 malformed documents that are invalid under EVERY serde_json
+    ///   feature configuration (round 4: the first battery included
+    ///   out-of-range numbers, which `arbitrary_precision` accepts);
+    /// - the two private keys to which serde_json gives a meaning only under a
+    ///   feature this crate does not enable but a downstream crate can unify
+    ///   in: `$serde_json::private::Number` (`arbitrary_precision`) and
+    ///   `$serde_json::private::RawValue` (`raw_value`). These documents are
+    ///   the ONLY input serde ever echoes — as ONE scalar literal.
+    ///
+    /// (PR #25 round 5, P2: the first version claimed "one integer literal,
+    /// only under `arbitrary_precision`" — but `RawValue` echoes floats and
+    /// `Number` echoes booleans too — and printed `bad.len() + 1` as the
+    /// count whatever was recorded, with a maximum taken over one more.)
+    /// Under the default features the private-key documents are plain
+    /// objects and contribute nothing.
     #[test]
     fn serde_messages_do_not_trip_the_backstop_sampled() {
+        /// No sampled message comes near the cap: this is half of it.
+        const SAMPLED_MAX: usize = 128;
+        /// The longest scalar literal serde may echo: an f64 in shortest form.
+        const LITERAL_MAX: usize = 32;
+        let cap = MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES;
+
         let deep = "[".repeat(2000);
-        let bad: Vec<&str> = vec![
+        let mut bad: Vec<String> = [
             "",
             "{",
             "}",
@@ -778,43 +863,147 @@ mod parser_message_tests {
             "{\"a\":+1}",
             "{'a':1}",
             "{\"a\";1}",
-        ];
-        assert_eq!(bad.len(), 36, "battery size is part of the claim");
-        let mut longest = 0usize;
-        for input in bad.iter().chain([&deep.as_str()]) {
-            let raw = serde_json::from_str::<serde_json::Value>(input)
-                .expect_err(
-                    "every battery entry must fail to parse, in every feature configuration",
-                )
-                .to_string();
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(bad.len(), 36);
+        bad.push(deep);
+        assert_eq!(bad.len(), 37, "36 documents plus one 2000-deep array");
+
+        let mut scalars: Vec<String> = [
+            "123456789",
+            "-9223372036854775808",
+            "18446744073709551615",
+            "999999999999999999999999",
+            "true",
+            "false",
+            "null",
+            "[]",
+            "{}",
+            "0.125",
+            "1.79e308",
+            "5e-324",
+            "1e21",
+            "-1e-300",
+            "0.1",
+            "123456789012345678901234567890",
+            "1.7976931348623157e308",
+            "\"a\na\"",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect::<Vec<_>>();
+        // A STRING value under a private key is not echoed: under `raw_value`
+        // it is the fixed `expected value at line 1 column 1`, under
+        // `arbitrary_precision` the fixed `invalid number at line 1 column 1`.
+        // Pinned here because a `visit_str` echo would be input-length-controlled.
+        scalars.push(format!("\"{}\"", "a".repeat(100_000)));
+        scalars.push("\"q\\\"q\\u0001\"".to_string());
+        let tagged: Vec<String> = [
+            "$serde_json::private::Number",
+            "$serde_json::private::RawValue",
+        ]
+        .into_iter()
+        .flat_map(|key| {
+            scalars
+                .iter()
+                .map(move |value| format!("{{\"{key}\":{value}}}"))
+        })
+        .collect();
+
+        #[derive(Default)]
+        struct Stats {
+            recorded: usize,
+            malformed: usize,
+            tagged: usize,
+            echoed: usize,
+            longest: usize,
+            longest_literal: usize,
+        }
+        fn record(stats: &mut Stats, kind: &str, malformed: bool, doc: &str, raw: String) {
+            assert!(raw.len() <= SAMPLED_MAX, "{kind} {doc:.60} -> {raw}");
             assert!(
-                raw.len() <= MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES,
-                "{input:?} -> {raw:?}"
+                !raw.chars().any(char::is_control),
+                "{kind} {doc:.60} -> {raw}"
             );
-            assert!(!raw.chars().any(char::is_control), "{input:?} -> {raw:?}");
             assert_eq!(
                 &parser_message(&raw),
                 &raw,
-                "identity on serde output: {raw:?}"
+                "identity on serde output: {raw}"
             );
-            longest = longest.max(raw.len());
+            if raw.starts_with("invalid type: ") {
+                // A scalar literal serde echoes. (`null`, `sequence`, `map` and an
+                // out-of-range `number` are named without one.)
+                if let Some(literal) = raw.split('`').nth(1) {
+                    assert!(literal.len() <= LITERAL_MAX, "{doc:.60} -> {raw}");
+                    stats.echoed += 1;
+                    stats.longest_literal = stats.longest_literal.max(literal.len());
+                }
+            } else {
+                // A syntax error. It back-quotes grammar tokens only
+                // (``expected `:` ``), never input: every token is short.
+                for token in raw.split('`').skip(1).step_by(2) {
+                    assert!(
+                        token.len() <= 16,
+                        "input echoed in a syntax error: {raw:.120}"
+                    );
+                }
+            }
+            stats.recorded += 1;
+            stats.longest = stats.longest.max(raw.len());
+            if malformed {
+                stats.malformed += 1;
+            } else {
+                stats.tagged += 1;
+            }
         }
 
-        // The one place serde echoes input at all: under `arbitrary_precision`
-        // a private-number document is an error naming ONE integer literal;
-        // under the default features it is simply an object. Either way the
-        // message is within the cap and untouched.
-        let tagged = "{\"$serde_json::private::Number\":123456789}";
-        if let Err(e) = serde_json::from_str::<serde_json::Value>(tagged) {
-            let raw = e.to_string();
-            assert!(raw.contains("integer `123456789`"), "{raw}");
-            assert!(raw.len() <= MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES, "{raw}");
-            assert_eq!(&parser_message(&raw), &raw);
-            longest = longest.max(raw.len());
+        let mut stats = Stats::default();
+        let both = |doc: &str| {
+            [
+                serde_json::from_slice::<serde_json::Value>(doc.as_bytes())
+                    .err()
+                    .map(|e| e.to_string()),
+                serde_json::from_str::<serde_json::Value>(doc)
+                    .err()
+                    .map(|e| e.to_string()),
+            ]
+        };
+        for doc in &bad {
+            let errors = both(doc);
+            assert!(
+                errors[0].is_some() && errors[1].is_some(),
+                "the malformed battery is feature-independent; this one parsed: {doc:.60}"
+            );
+            for raw in errors.into_iter().flatten() {
+                record(&mut stats, "malformed", true, doc, raw);
+            }
         }
+        for doc in &tagged {
+            for raw in both(doc).into_iter().flatten() {
+                record(&mut stats, "private key", false, doc, raw);
+            }
+        }
+        assert_eq!(
+            stats.malformed,
+            37 * 2,
+            "every malformed document fails through both entry points"
+        );
+        assert_eq!(stats.recorded, stats.malformed + stats.tagged);
+        assert!(stats.longest <= SAMPLED_MAX);
+        let Stats {
+            recorded,
+            malformed,
+            tagged,
+            echoed,
+            longest,
+            longest_literal,
+        } = stats;
         eprintln!(
-            "sampled {} serde messages; longest {longest} bytes (cap {MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES})",
-            bad.len() + 1
+            "sampled {recorded} serde messages: {malformed} from 37 malformed documents x 2 entry points, \
+             {tagged} from private-key documents ({echoed} echoing a literal, longest literal {longest_literal} bytes); \
+             longest {longest} bytes (cap {cap})"
         );
     }
 }

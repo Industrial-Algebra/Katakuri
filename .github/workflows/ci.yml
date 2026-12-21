@@ -119,3 +119,7 @@ jobs:
       # The S3/S4 review loops verified 32-bit width correctness on this
       # target; keep it compiling.
       - run: cargo check --target wasm32-unknown-unknown --features hub
+      # Test targets must type-check here too: a Unix-only witness once broke
+      # this (PR #25 round 5) and no other job compiles tests for a non-host
+      # target.
+      - run: cargo check --tests --target wasm32-unknown-unknown --features digest

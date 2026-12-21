@@ -356,6 +356,13 @@ pub(crate) fn read_checkpoint(path: &Path, policy: &TrustPolicy) -> Result<Vec<u
 ///   invalid-UTF-8 path is never `to_string_lossy`-decoded whole (a 100 KB
 ///   such path allocated 400 KB and misreported its length — round 2, P1).
 ///   Only the kept tail is decoded, lossily, at the end.
+/// - **Start aligned only across a real character.** If the cut falls inside
+///   a well-formed multi-byte sequence, the kept tail starts at that
+///   sequence's lead byte (at most 3 bytes further back, so the kept tail is
+///   at most `CAP + 3` bytes). A stray continuation byte — one that follows a
+///   complete character, or exceeds the length its lead byte declares — is
+///   not a character: the cut stays where it is, so the valid character
+///   before it is neither split nor silently included.
 /// - **Original length.** The stamp reports the path's ORIGINAL byte length,
 ///   not the decoded character count.
 ///
@@ -371,34 +378,55 @@ fn path_excerpt(path: &Path) -> String {
         let kept = String::from_utf8_lossy(bytes);
         return kept.chars().flat_map(char::escape_debug).collect();
     }
-    // Long path: keep the LAST `CAP` bytes. Align only the START to a
-    // character boundary, by backing up over continuation bytes (at most 3)
-    // to the lead byte — so a multi-byte character is never split. Nothing
-    // here requires the tail to validate: whatever is invalid inside it decodes
-    // lossily below — on ≤ `CAP + 3` bytes — so the allocation is bounded by
-    // the cap, never by the path. (PR #25 round 3, P3: the first version
-    // required the whole suffix to validate, so one invalid byte at the end
-    // slid the start forward through valid characters.)
-    let mut start = true_len - CAP;
-    // Back up AT MOST three bytes — one fewer than the longest UTF-8 sequence
-    // — to the lead byte of a character straddling the cut. A longer run of
-    // continuation bytes is not a character but invalid UTF-8: stop there and
-    // let the lossy decode below render it, so the work is bounded by the cap
-    // whatever the path contains. (PR #25 round 4, P1: an unbounded
-    // look-behind walked back 99,936 positions over a path of `0x80` bytes
-    // and decoded all of it — 300,018 bytes.)
-    for _ in 0..3 {
-        if start == 0 || bytes[start] & 0xC0 != 0x80 {
-            break;
-        }
-        start -= 1;
-    }
+    // Long path: keep the LAST `CAP` bytes, and align the START to the lead
+    // byte of a well-formed character straddling the cut — and to nothing
+    // else. Nothing here requires the tail to validate: whatever is invalid
+    // inside it decodes lossily below — on ≤ `CAP + 3` bytes — so the
+    // allocation is bounded by the cap, never by the path. (PR #25 round 3,
+    // P3: the first version required the whole suffix to validate, so one
+    // invalid byte at the end slid the start forward through valid
+    // characters. Round 4, P1: an unbounded look-behind walked back 99,936
+    // positions over a path of `0x80` bytes. Round 5, P2: three unconditional
+    // backward steps split the VALID character before a stray byte.)
+    let start = lead_spanning(bytes, true_len - CAP).unwrap_or(true_len - CAP);
     let kept = String::from_utf8_lossy(&bytes[start..]);
     let mut out = String::with_capacity(CAP * 10 + 48);
     out.push('…');
     out.extend(kept.chars().flat_map(char::escape_debug));
     out.push_str(&format!(" ({true_len} bytes)"));
     out
+}
+
+/// If `at` is a continuation byte that belongs to a UTF-8 sequence whose lead
+/// byte lies at most three positions before it, return that lead byte's index.
+///
+/// `None` when `at` is itself a lead byte, or is a stray continuation byte —
+/// one that follows a complete character, that exceeds the length its lead
+/// byte declares, or that sits in a run of continuation bytes longer than any
+/// sequence. At most three bytes before `at` are examined, so the work is
+/// bounded whatever the path contains. Lead ranges are by prefix class only
+/// (WTF-8 surrogate sequences on Windows align like any 3-byte sequence).
+fn lead_spanning(bytes: &[u8], at: usize) -> Option<usize> {
+    if at == 0 || bytes[at] & 0xC0 != 0x80 {
+        return None;
+    }
+    for dist in 1..=3 {
+        let i = at.checked_sub(dist)?;
+        let lead = bytes[i];
+        if lead & 0xC0 == 0x80 {
+            continue;
+        }
+        // The sequence is `lead` followed by `len - 1` continuation bytes; `at`
+        // is inside it exactly when it comes before the sequence's end.
+        let len = match lead {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => 0,
+        };
+        return (dist < len).then_some(i);
+    }
+    None
 }
 
 fn io_error(path: &Path, detail: &str) -> KatakuriError {
@@ -517,8 +545,17 @@ pub const MAX_LAYOUT_PROBLEMS: usize = 16;
 /// must make room for (`"weight layout mismatch: "`).
 const LAYOUT_DISPLAY_PREFIX_BYTES: usize = 24;
 
-/// Room reserved for the remainder clause — `"; ... and N more (omitted
-/// from this diagnostic)"` — with `N` up to 20 digits, plus the `; ` join.
+/// Room reserved for the remainder clause,
+/// `"; ... and N more (omitted from this diagnostic)"`: 46 bytes plus the
+/// digits of `N`. On a 32-bit target every possible `N` fits (`usize::MAX`
+/// has ten digits: 56 bytes); on a 64-bit target every `N < 10^14` fits (60
+/// bytes). (PR #25 round 5, P3: this said "up to 20 digits", which renders
+/// 66.) No constructible input
+/// approaches the limit: `N` counts divergences, and each is either an
+/// unexpected tensor — at most 1,941,807 fit in a header of S1's 100 MB cap,
+/// an entry being at least 53 bytes — or one per spec tensor, each a 4-byte
+/// `MlpLayerSpec`, so `10^14` of them is 400 TB of spec. A debug assertion
+/// at the render site checks the clause against this reserve.
 const LAYOUT_REMAINDER_RESERVE_BYTES: usize = 60;
 
 /// Check the tensor set against [`MlpSpec::expected_tensors`], collecting
@@ -605,6 +642,12 @@ fn validate_layout(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), Katak
         let mut detail = problems.join("; ");
         if omitted > 0 {
             let tail = format!("; ... and {omitted} more (omitted from this diagnostic)");
+            debug_assert!(
+                tail.len() <= LAYOUT_REMAINDER_RESERVE_BYTES,
+                "remainder clause is {} bytes, over the {} reserved",
+                tail.len(),
+                LAYOUT_REMAINDER_RESERVE_BYTES
+            );
             detail.push_str(&tail);
         }
         debug_assert!(
@@ -858,6 +901,98 @@ mod path_excerpt_tests_r2 {
             );
             assert!(out.ends_with("(100000 bytes)"), "0x{byte:02x}: {out:.120}");
         }
+    }
+
+    /// PR #25 round 5, P2: alignment must not split a VALID character that
+    /// precedes a stray continuation byte. Align only when a well-formed
+    /// sequence actually spans the cut; otherwise keep the nominal cut.
+    ///
+    /// Each row puts the cut — 64 bytes from the end — on the first byte of
+    /// `at_cut`. Expected renderings are hand-derived from that rule.
+    #[test]
+    fn r5_only_a_sequence_spanning_the_cut_is_aligned_to() {
+        use std::os::unix::ffi::OsStrExt;
+        const FFFD: &str = "\u{FFFD}";
+        let x = |n: usize| "x".repeat(n);
+        // (bytes ending exactly at the cut, bytes from the cut on, kept rendering)
+        let cases: Vec<(&[u8], &[u8], String)> = vec![
+            (
+                &[0xF0, 0x9F, 0x98, 0xB8],
+                &[0x80],
+                format!("{FFFD}{}", x(63)),
+            ), // 😸, then a stray: neither split nor included
+            (&[0xE4, 0xB8, 0xAD], &[0x80], format!("{FFFD}{}", x(63))), // 国, then a stray
+            (&[0xC3, 0xA9], &[0x80], format!("{FFFD}{}", x(63))),       // é, then a stray
+            (&[0xC3], &[0xA9], format!("é{}", x(63))), // a genuine 2-byte split: aligned
+            (&[0xF0, 0x9F, 0x98], &[0xB8], format!("😸{}", x(63))), // a genuine 4-byte split: aligned
+            (&[0xE0, 0x80, 0x80], &[0x80], format!("{FFFD}{}", x(63))), // more continuation bytes than the lead declares
+            (b"A", &[0x80], format!("{FFFD}{}", x(63))),                // ASCII, then a stray
+            (
+                &[0xC3, 0xA9],
+                &[0x80, 0x80],
+                format!("{FFFD}{FFFD}{}", x(62)),
+            ), // a complete character, then two strays
+            // the cut is ASCII: a truncated sequence before it is not pulled in
+            (&[0xE1, 0x80], b"x", x(64)),
+        ];
+        for (before, at_cut, kept) in cases {
+            let mut raw = b"yyyy".to_vec();
+            raw.extend_from_slice(before);
+            raw.extend_from_slice(at_cut);
+            raw.extend(std::iter::repeat_n(b'x', 64 - at_cut.len()));
+            let out = path_excerpt(Path::new(std::ffi::OsStr::from_bytes(&raw)));
+            assert_eq!(
+                out,
+                format!("…{kept} ({} bytes)", raw.len()),
+                "tail {:02x?} | {:02x?}",
+                before,
+                at_cut
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod remainder_clause_tests {
+    use super::*;
+
+    fn clause(n: usize) -> String {
+        format!("; ... and {n} more (omitted from this diagnostic)")
+    }
+
+    /// The clause is 46 bytes plus the digits of the count.
+    #[test]
+    fn r5_remainder_clause_is_forty_six_bytes_plus_digits() {
+        assert_eq!(clause(0).len(), 47);
+        assert_eq!(
+            clause(usize::MAX).len(),
+            46 + format!("{}", usize::MAX).len()
+        );
+    }
+
+    /// On a 32-bit target `usize::MAX` has ten digits (56 bytes): every count
+    /// that can exist fits the reserve.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn r5_remainder_reserve_covers_every_possible_count() {
+        assert!(clause(usize::MAX).len() <= LAYOUT_REMAINDER_RESERVE_BYTES);
+    }
+
+    /// PR #25 round 5, P3: the reserve was documented as covering a 20-digit
+    /// count. On this target it covers 14. Pin where the clause stops fitting,
+    /// so the documentation cannot drift from the format string again.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn r5_remainder_reserve_covers_exactly_fourteen_digits() {
+        assert_eq!(
+            clause(99_999_999_999_999).len(),
+            LAYOUT_REMAINDER_RESERVE_BYTES
+        );
+        assert_eq!(
+            clause(100_000_000_000_000).len(),
+            LAYOUT_REMAINDER_RESERVE_BYTES + 1
+        );
+        assert_eq!(clause(usize::MAX).len(), LAYOUT_REMAINDER_RESERVE_BYTES + 6);
     }
 }
 
