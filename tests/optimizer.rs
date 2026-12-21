@@ -54,6 +54,10 @@ fn permissive_policy() -> TrustPolicy {
     }
 }
 
+/// A fresh directory under the platform's temporary root. A root near the
+/// platform's path limit leaves no room for the directories and fixtures
+/// made under it: under such a root this suite's failures all come from
+/// this helper — at `create_dir_all`, or when writing a fixture inside.
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1829,8 +1833,9 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // COMPONENT is capped by the OS (NAME_MAX = 255 on Linux), so a long
     // directory path is built from short ones (`./././…`, two bytes each);
     // the TOTAL is capped too (PATH_MAX = 4096), and the temporary
-    // directory itself uses part of it — a 1,836-byte TMPDIR is legal, and
-    // already over the cap. So the path is the SMALLEST one over the cap
+    // directory itself uses part of it — a temporary root of 1,836 bytes is
+    // legal on Linux, and already over the cap. So the path is the SMALLEST
+    // one over the cap
     // that still names this directory: no such component at all when the
     // directory is over it already, else just enough of them. If even that
     // is refused, the directory case cannot be built there; it is skipped,
@@ -1848,22 +1853,32 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
         long_dir.as_os_str().len() > 1024,
         "path must exceed the cap"
     );
-    if let Err(refused) = std::fs::symlink_metadata(&long_dir) {
-        // Refused for its LENGTH, and for nothing else. Established without
-        // `io::ErrorKind::InvalidFilename`, which is newer than this crate's
-        // MSRV (PR #25 round 11, P2), and without an errno constant: the same
-        // call on this directory with a last component that no filesystem
-        // accepts is refused with the same OS error, while the directory
-        // itself still resolves.
+    let resolved = std::fs::symlink_metadata(&long_dir);
+    #[cfg(unix)]
+    if let Err(refused) = &resolved {
+        // Refused for its LENGTH, and for nothing else: the directory
+        // resolves and is SEARCHABLE — a short child of it that does not
+        // exist is reported missing, not denied — and the refusal is the
+        // OS's own "file name too long" code. Anything else fails this
+        // test. (PR #25 round 12, P2: the two refusals were only compared
+        // with each other, and a directory the process cannot search —
+        // created with mode 0666 under `umask 0111` — made both fail alike,
+        // with `EACCES`.) Neither check needs `io::ErrorKind::InvalidFilename`,
+        // which is newer than this crate's MSRV (round 11, P2); `libc` is a
+        // dependency of the `digest` feature on Unix.
         assert!(
             std::fs::symlink_metadata(&dir).is_ok(),
             "the directory exists; only the length of a longer spelling of it can be refused"
         );
-        let probe = std::fs::symlink_metadata(dir.join("n".repeat(300)))
-            .expect_err("a 300-byte component is refused");
+        let child = std::fs::symlink_metadata(dir.join("n")).expect_err("no such entry");
+        assert_eq!(
+            child.kind(),
+            std::io::ErrorKind::NotFound,
+            "the directory must be searchable, or its long spelling is refused for another reason: {child}"
+        );
         assert_eq!(
             refused.raw_os_error(),
-            probe.raw_os_error(),
+            Some(libc::ENAMETOOLONG),
             "refused as too long, not for another reason: {refused}"
         );
         eprintln!(
@@ -1872,6 +1887,11 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
         );
         return;
     }
+    // Off Unix no code is named here, so a refusal is not classified: it
+    // fails the test rather than skipping the case.
+    #[cfg(not(unix))]
+    resolved
+        .expect("the oversized-directory case needs a Unix path limit; this spelling must resolve");
     let nrf_src = long_dir.clone();
     let nrf = load_optimizer_state(&nrf_src, &policy, &spec).expect_err("long dir must fail");
     assert!(matches!(

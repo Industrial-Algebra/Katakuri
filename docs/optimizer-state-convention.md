@@ -305,12 +305,11 @@ Do not reason about *when* a value comes through unchanged: identity is
   document itself, each parse counting its own depth and reporting the
   reparsed text's own coordinates, bounded by that text's length — itself
   never more than the document's. Nested 128 levels deep is `recursion
-  limit exceeded at line L column C`, the position being that of the
-  128th opening delimiter in the reparsed text — for the compact,
-  unpadded fixtures of the test, line 1, column 128 for nested arrays and
-  636 for nested `{"x":…}` objects (127 levels parse); whatever precedes
-  the first delimiter moves it (one leading space: 129 and 637; a
-  newline: line 2) — and a number that overflows f64, `1e999`, is
+  limit exceeded at line L column C`, reported just after the opening
+  delimiter that brings the nesting depth to 128 (127 levels parse); for
+  nested arrays with nothing before them, line 1, column 128 — whitespace
+  or a completed sibling before that delimiter moves the column and not
+  the depth — and a number that overflows f64, `1e999`, is
   `number out of range` unless `arbitrary_precision` is on, when it
   parses; an inner document carrying a
   private key behaves as the outer one, and its type error is raised before

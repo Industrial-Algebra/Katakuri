@@ -160,11 +160,11 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// parse counting its own depth and reporting the reparsed text's OWN
 /// coordinates, bounded by that text's length — itself never more than the
 /// document's. Nested 128 levels deep is `recursion limit exceeded at line
-/// L column C`, the position being that of the 128th opening delimiter in
-/// the reparsed text: for the compact, unpadded fixtures of the test, line
-/// 1, column 128 for nested arrays and 636 for nested `{"x":…}` objects
-/// (127 levels parse) — and whatever precedes the first delimiter moves
-/// it (one leading space: 129 and 637; a newline: line 2). A
+/// L column C`, reported just after the opening delimiter that brings the
+/// nesting depth to 128, in the reparsed text's own bytes and lines: for
+/// nested arrays with nothing before them, line 1, column 128 (127 levels
+/// parse). Whitespace, or a completed sibling, before that delimiter moves
+/// the column and not the depth. A
 /// number that overflows f64, `1e999`, is `number out of range` unless
 /// `arbitrary_precision` is on, when it parses. And an inner document
 /// carrying a private key behaves as the outer one — its type
@@ -741,10 +741,11 @@ mod bounded_excerpt_size_tests {
             format!("{}... ({N} bytes)", "\\u{1f}".repeat(63))
         );
         assert_eq!(bounded_excerpt(&control).len(), 63 * 6 + STAMP);
-        // A setback of TWO: byte 64 is the third byte of a three-byte
-        // character that starts at 62 — the cut backs up two bytes and
-        // keeps 62. And of THREE: byte 64 is the fourth byte of a four-byte
-        // character that starts at 61 — 61 kept. (Round 9, P3: with only the
+        // A setback of TWO: byte 64 — the last byte of the window — is the
+        // SECOND byte of a three-byte character occupying bytes 63–65; the
+        // cut backs up two bytes and keeps 62. And of THREE: byte 64 is the
+        // THIRD byte of a four-byte character occupying bytes 62–65 — 61
+        // kept. (Round 9, P3: with only the
         // one-byte setback pinned, a renderer that backs up three bytes
         // whenever the byte before the cut is a continuation byte — right
         // for setbacks of one and three — passed every test, and so did one
@@ -763,12 +764,13 @@ mod bounded_excerpt_size_tests {
             format!("{}... ({N} bytes)", "x".repeat(61))
         );
         assert_eq!(bounded_excerpt(&split3).len(), 61 + STAMP);
-        // A split TWO-byte character: 63 x's, then `é` (bytes 63 and 64) —
-        // the cut backs up one byte and keeps the 63. The same length as the
-        // 81-byte row above, different content: a renderer that steps
-        // FORWARD past a split two-byte character keeps the `é` — 65 bytes,
-        // 83 rendered — which the length shows, and the whole rendering
-        // shows again, with the content. (Round 10, P3.)
+        // A split TWO-byte character: 63 x's, then `é` (bytes 64 and 65) —
+        // byte 64 is its first byte, so the cut backs up one byte and keeps
+        // the 63. The same length as the 81-byte row above, different
+        // content: a renderer that steps FORWARD past a split character
+        // keeps the `é` — 65 bytes, 83 rendered — which the length shows,
+        // and the whole rendering shows again, with the content. (Round 10,
+        // P3.)
         let split_2 = format!("{}é{}", "x".repeat(63), "y".repeat(N - 65));
         assert_eq!(split_2.len(), N);
         assert_eq!(
@@ -776,12 +778,12 @@ mod bounded_excerpt_size_tests {
             format!("{}... ({N} bytes)", "x".repeat(63))
         );
         assert_eq!(bounded_excerpt(&split_2).len(), 63 + STAMP);
-        // A space right before a split two-byte character: 62 x's, a space,
-        // then `é` (bytes 63 and 64). 63 bytes are kept and render 81, as in
-        // the row above — but the LAST kept byte is whitespace: a renderer
-        // that trims trailing ASCII whitespace after backing up keeps 62 and
-        // renders 80. (Round 11: the one renderer mutation found to survive
-        // the six rows above.)
+        // A space right before a split two-byte character: 62 x's, a space
+        // (byte 63), then `é` (bytes 64 and 65). The 62 x's and the space
+        // are kept — 63 bytes, rendered 81, as in the row above — but the
+        // LAST kept byte is whitespace: a renderer that trims trailing ASCII
+        // whitespace after backing up keeps 62 and renders 80. (Round 11: the
+        // one renderer mutation found to survive the six rows above.)
         let split_2_space = format!("{} é{}", "x".repeat(62), "y".repeat(N - 65));
         assert_eq!(split_2_space.len(), N);
         assert_eq!(
@@ -789,6 +791,33 @@ mod bounded_excerpt_size_tests {
             format!("{} ... ({N} bytes)", "x".repeat(62))
         );
         assert_eq!(bounded_excerpt(&split_2_space).len(), 63 + STAMP);
+        // Four renderers the round-12 reviewer found to survive the rows
+        // above, each with the row that kills it: one that trims LEADING
+        // whitespace (a leading space is kept like any other printable
+        // byte); one that steps forward over a four-byte character split
+        // after one or two of its bytes (the window then ends at 63 or 62
+        // x's — `\u{1D11E}` is never kept); and one that rounds the stamped
+        // length down to an even number (an odd length is stamped odd).
+        let leading = format!(" {}é{}", "x".repeat(62), "y".repeat(N - 65));
+        assert_eq!(leading.len(), N);
+        assert_eq!(
+            bounded_excerpt(&leading),
+            format!(" {}... ({N} bytes)", "x".repeat(62))
+        );
+        for kept in [62, 63] {
+            let four = format!("{}\u{1D11E}{}", "x".repeat(kept), "y".repeat(N - 4 - kept));
+            assert_eq!(four.len(), N);
+            assert_eq!(
+                bounded_excerpt(&four),
+                format!("{}... ({N} bytes)", "x".repeat(kept))
+            );
+        }
+        let odd = format!("{}é{}", "x".repeat(63), "y".repeat(99_999 - 65));
+        assert_eq!(odd.len(), 99_999);
+        assert_eq!(
+            bounded_excerpt(&odd),
+            format!("{}... ({} bytes)", "x".repeat(63), 99_999)
+        );
         assert_eq!(
             bounded_excerpt(&'\''.to_string().repeat(N)).len(),
             64 * 2 + STAMP,
@@ -988,7 +1017,7 @@ mod parser_message_tests {
     /// (PR #25 round 7, P2: the counter recognised a literal by its backticks
     /// only. serde prints an echoed STRING in double quotes, so a `visit_str`
     /// echo was invisible to it: a patched serde_json that echoed strings left
-    /// all 201 tests green. An `invalid type` message must now carry either a
+    /// the suite green. An `invalid type` message must now carry either a
     /// short literal or a known category, and may not contain a double quote.)
     ///
     /// Under the default features a private-key document is a plain object —
@@ -1122,7 +1151,7 @@ mod parser_message_tests {
                 // length-controlled case — so it is rejected by its shape, not
                 // counted. (PR #25 round 7, P2: this counter recognised a
                 // literal by its backticks only, so a serde `visit_str` that
-                // echoed a string left all 201 tests green.)
+                // echoed a string left the suite green.)
                 assert!(
                     !raw.contains('"'),
                     "a string value is echoed: {kind} {doc:.60} -> {raw:.160}"
@@ -1599,11 +1628,10 @@ mod parser_message_tests {
     ///   feature, range and depth limits as the document itself, each parse
     ///   counting its own depth and reporting the reparsed text's own
     ///   coordinates, bounded by that text's length (127 levels of nesting
-    ///   parse, 128 do not). The position is that of the 128th opening
-    ///   delimiter in the reparsed text — in the compact, unpadded fixtures
-    ///   below, line 1, column 128 for nested arrays and 636 for nested
-    ///   `{"x":…}` objects — and whatever precedes the first delimiter
-    ///   moves it (one leading space: 129 and 637; a newline: line 2).
+    ///   parse, 128 do not). The position is the one `parser_message`
+    ///   documents: just after the opening delimiter that brings the depth
+    ///   to 128. The table at the end of this test pins it for arrays,
+    ///   objects, a leading space, a newline and completed siblings.
     ///   `1e999` is out of range only without `arbitrary_precision`; and an inner document carrying a
     ///   private key behaves as if it were the outer one — its type error is
     ///   raised BEFORE trailing garbage is reached, so `{"…RawValue":42} x`
@@ -2094,13 +2122,13 @@ mod parser_message_tests {
         // — that holds a string of 100 nested arrays parses: 201 levels in
         // all, where the document alone is stopped at its 128th. The string's
         // 128th level is still refused, at the same limit as the document's,
-        // and the position reported is the STRING's own: that of its 128th
-        // opening delimiter — in these unpadded fixtures column 128 for
-        // nested arrays, 636 for nested `{"x":…}` objects; a leading space
-        // would make them 129 and 637 — while that byte is some other byte
-        // of the document. (Round 10, P2: the first version of
-        // this carried a stray bracket — 102 containers, 202 levels — and
-        // checked a byte that happened to be `[` as well.)
+        // and the position reported is the STRING's own: just after the
+        // opening delimiter that brings its depth to 128 — in these unpadded
+        // fixtures column 128 for nested arrays, 636 for nested `{"x":…}`
+        // objects — while that byte is some other byte of the document.
+        // (Round 10, P2: the first version of this carried a stray bracket
+        // — 102 containers, 202 levels — and checked a byte that happened to
+        // be `[` as well.)
         let arrays = |levels: usize| "[".repeat(levels);
         let inner_text = |levels: usize| format!("\"{}0{}\"", arrays(levels), "]".repeat(levels));
         // the document up to the value's opening quote; the string's first
@@ -2152,7 +2180,8 @@ mod parser_message_tests {
                 ))
             );
             // the same limit, a different shape: nested objects are five
-            // bytes a level, so the 128th opens at the string's byte 636.
+            // bytes a level, so the delimiter that brings the depth to 128
+            // opens at the string's byte 636.
             // That text carries quotes, so it is made a JSON string literal
             // the way serde makes one — not by hand.
             let level = "{\"x\":";
@@ -2170,6 +2199,96 @@ mod parser_message_tests {
                     level.len() * 127 + 1
                 ))
             );
+
+            // The rule behind those two columns (round 12, P2: this said "the
+            // 128th opening delimiter", which a completed sibling before
+            // the arrays makes false): the position is just after the
+            // opening delimiter that brings the DEPTH to 128. A completed
+            // sibling is an opening delimiter that adds no depth; leading
+            // whitespace is no delimiter at all. Each row's hand-written
+            // position is what the depth count must produce, and what serde
+            // must report — on the bare text, and inside the document
+            // through both parsers.
+            let at_depth_128 = |text: &str| {
+                let (mut depth, mut line, mut line_start) = (0isize, 1usize, 0usize);
+                for (i, b) in text.bytes().enumerate() {
+                    if b == b'\n' {
+                        line += 1;
+                        line_start = i + 1;
+                    }
+                    if b == b'[' || b == b'{' {
+                        depth += 1;
+                        if depth == 128 {
+                            return format!("at line {line} column {}", i + 1 - line_start);
+                        }
+                    } else if b == b']' || b == b'}' {
+                        depth -= 1;
+                    }
+                }
+                panic!("no opening delimiter brings the depth to 128");
+            };
+            let arrays_text = |levels: usize| format!("{}0{}", arrays(levels), "]".repeat(levels));
+            let rows = [
+                ("nested arrays", arrays_text(128), "at line 1 column 128"),
+                ("nested objects", text.clone(), "at line 1 column 636"),
+                (
+                    "a leading space, arrays",
+                    format!(" {}", arrays_text(128)),
+                    "at line 1 column 129",
+                ),
+                (
+                    "a leading space, objects",
+                    format!(" {text}"),
+                    "at line 1 column 637",
+                ),
+                (
+                    "a leading newline, arrays",
+                    format!("\n{}", arrays_text(128)),
+                    "at line 2 column 128",
+                ),
+                (
+                    "a completed `[]`, arrays",
+                    format!("[[],{}]", arrays_text(127)),
+                    "at line 1 column 131",
+                ),
+                (
+                    "a completed `{}`, arrays",
+                    format!("[{{}},{}]", arrays_text(127)),
+                    "at line 1 column 131",
+                ),
+                (
+                    "two completed siblings, arrays",
+                    format!("[[],{{}},{}]", arrays_text(127)),
+                    "at line 1 column 134",
+                ),
+            ];
+            for (what, bare, hand) in rows {
+                assert!(balanced(&bare), "{what}: the text alone is well formed");
+                assert_eq!(at_depth_128(&bare), hand, "{what}: the depth count");
+                let document = format!("{prefix}{}{close}", serde_json::to_string(&bare).unwrap());
+                assert!(balanced(&document), "{what}: well formed");
+                let reported = |parsed: Result<serde_json::Value, serde_json::Error>| {
+                    parsed
+                        .err()
+                        .map(|e| e.to_string())
+                        .and_then(|m| m.rsplit_once("exceeded ").map(|(_, at)| at.to_string()))
+                };
+                assert_eq!(
+                    reported(serde_json::from_str(&document)).as_deref(),
+                    Some(hand),
+                    "{what}: in the document, from_str"
+                );
+                assert_eq!(
+                    reported(serde_json::from_slice(document.as_bytes())).as_deref(),
+                    Some(hand),
+                    "{what}: in the document, from_slice"
+                );
+                assert_eq!(
+                    reported(serde_json::from_str(&bare)).as_deref(),
+                    Some(hand),
+                    "{what}: the bare text"
+                );
+            }
         }
 
         // Nesting `RawValue` inside `RawValue`: every level escapes the one it

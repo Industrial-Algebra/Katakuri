@@ -792,7 +792,9 @@ mod tests {
     /// an 81-byte serde message. The witness pins what that exposed: the
     /// message must survive WHOLE — excerpting it produced
     /// `…parsing a string a... (81 bytes)`, doubling serde's notation and
-    /// cutting away `at line 1 column 3`, the only actionable part.
+    /// cutting away `at line 1 column 2`, the only actionable part. (PR #25
+    /// round 12, P2: this paragraph said column 3; the paragraph below,
+    /// written in round 11, says 2.)
     ///
     /// What is true instead (measured, PR #25 rounds 10 and 11): into a
     /// `Value`, a 100 KB unknown key leaves no trace at all — serde's

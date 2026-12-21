@@ -1160,7 +1160,7 @@ fn r4_declared_hash_having_the_correct_digest_as_a_prefix_is_rejected() {
     for (key, good) in [(META_SCHEMA_HASH, &schema), (META_MODEL_HASH, &model)] {
         // A case-insensitive comparison differs from an exact one only when
         // the digest has a letter in it; one without has probability
-        // (10/16)^64 ≈ 6e-14.
+        // (10/16)^64 ≈ 9e-14.
         let upper = good.to_ascii_uppercase();
         assert_ne!(
             upper, *good,
