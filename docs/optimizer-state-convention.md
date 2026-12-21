@@ -272,7 +272,11 @@ Do not reason about *when* a value comes through unchanged: identity is
   under `raw_value` the `RawValue` key's string is reparsed as JSON (text
   that is not JSON is a fixed phrase; an inner document carrying the other
   key behaves as the outer one, so an inner scalar may be echoed — as a
-  bounded literal). The
+  bounded literal). Only the first key of an object is examined, at any
+  depth. A `RawValue` string may nest the `RawValue` key; each level escapes
+  the one inside it, so the size nearly doubles per level and a 100 MB header
+  holds fewer than 25. A number token under an inner `Number` key echoes the
+  category `number`, never its digits. The
   sampled battery — 37 malformed documents (asserted invalid in every
   feature configuration) plus both keys with twenty values each, through
   both entry points, under four feature configurations — has 101 bytes as

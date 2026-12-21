@@ -125,7 +125,12 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// the `Number` key's string is parsed as a number; under `raw_value` the
 /// `RawValue` key's string is reparsed as JSON — text that is not JSON is a
 /// fixed phrase, and an inner document carrying the other key behaves as the
-/// outer one, so an inner scalar may be echoed, as a bounded literal.
+/// outer one, so an inner scalar may be echoed, as a bounded literal. Only
+/// the FIRST key of an object is examined, at any depth. A `RawValue` string
+/// may nest the `RawValue` key; each level escapes the one inside it, so the
+/// size nearly doubles per level and a 100 MB header holds fewer than 25. A
+/// number token under an inner `Number` key echoes the category `number`,
+/// never its digits.
 ///
 /// The sampled battery — 37 malformed documents, asserted invalid through
 /// both entry points in every feature configuration, plus both private keys
@@ -1078,6 +1083,9 @@ mod parser_message_tests {
     ///   and an inner document carrying the OTHER private key behaves as if
     ///   it were the outer one — so an inner scalar may be echoed, as a
     ///   bounded literal, never as the string that contained it.
+    /// - key position and nesting: a private key counts only as the FIRST key
+    ///   of its object; `RawValue` inside `RawValue` is reparsed level by
+    ///   level, and the depth a header can hold is bounded by escaping.
     #[test]
     fn r6_string_values_under_private_keys_are_never_echoed_as_strings() {
         const NUMBER: &str = "$serde_json::private::Number";
@@ -1091,11 +1099,28 @@ mod parser_message_tests {
             /// It parses unless the `Number` key is active too; then it fails
             /// with `invalid type: boolean `<literal>`, …` (an inner echo).
             FailsIfNumber(&'static str),
+            /// A number TOKEN inside the inner document. With the `RawValue`
+            /// key active it always fails, and the echo is the CATEGORY
+            /// (`number`), never the digits (`raw_value` alone stops earlier:
+            /// out of range). With the key inactive the document just parses.
+            NumberToken,
         }
         let long = "a".repeat(100_000);
+        let digits = "1".repeat(4_000);
+        // `leaf` wrapped in `depth` RawValue documents: each level's text is
+        // what the next one holds, escaped. `as_string` makes a fixture of it.
+        let doc_at = |depth: usize, leaf: &str| {
+            let mut doc = leaf.to_string();
+            for _ in 0..depth {
+                doc = format!("{{\"{RAW}\":{}}}", serde_json::to_string(&doc).unwrap());
+            }
+            doc
+        };
+        let as_string = |doc: String| serde_json::to_string(&doc).unwrap();
         // a string whose text is itself a document carrying the OTHER private key
         let inner = r#""{\"$serde_json::private::Number\":true}""#;
-        let cases: [(&str, String, When); 15] = [
+        let inner_number = as_string(doc_at(1, &format!("{{\"{NUMBER}\":{digits}}}")));
+        let cases: [(&str, String, When); 18] = [
             (
                 NUMBER,
                 "\"abc\"".into(),
@@ -1139,6 +1164,14 @@ mod parser_message_tests {
             (RAW, "\"{\\\"a\\\":1}\"".into(), When::Parses),
             (RAW, "\"[1,2]\"".into(), When::Parses),
             (RAW, inner.into(), When::FailsIfNumber("true")),
+            // three levels down: each level reparses the one it holds
+            (RAW, as_string(doc_at(3, "\"zzz\"")), When::Parses),
+            (
+                RAW,
+                as_string(doc_at(3, "@")),
+                When::Fails("expected value at line 1 column 1"),
+            ),
+            (RAW, inner_number, When::NumberToken),
         ];
         let active = active_keys();
         for (key, value, expected) in &cases {
@@ -1168,24 +1201,101 @@ mod parser_message_tests {
                             !key_active || !active.number,
                             "{label}: parsed, but an inner echo was expected (keys active: {active:?})"
                         ),
+                        When::NumberToken => assert!(
+                            !key_active,
+                            "{label}: parsed, but a failure was expected (keys active: {active:?})"
+                        ),
                     }
                     continue;
                 };
                 let want = match expected {
-                    When::Parses => panic!("{label}: parsed fine was expected, got {raw}"),
+                    When::Parses => panic!("{label}: a parse was expected, got {raw}"),
                     When::Fails(message) => message.to_string(),
                     When::FailsIfNumber(literal) if active.number => format!(
                         "invalid type: boolean `{literal}`, expected string containing a number at line 1 column 36"
                     ),
                     When::FailsIfNumber(_) => panic!("{label}: expected a parse, got {raw}"),
+                    When::NumberToken => {
+                        // The column is where the inner parse stopped: after the
+                        // number, which follows `{"<Number key>":` in the inner text.
+                        let column = 2 + NUMBER.len() + 2 + digits.len();
+                        if active.number {
+                            format!(
+                                "invalid type: number, expected string containing a number at line 1 column {column}"
+                            )
+                        } else {
+                            format!("number out of range at line 1 column {column}")
+                        }
+                    }
                 };
                 assert!(key_active, "{label}: the key is inactive, yet: {raw}");
                 assert_eq!(raw, want, "{label}");
-                // The string itself is never echoed: neither its bulk nor its marks.
+                // The string itself is never echoed — neither its bulk nor its
+                // marks — and a number token never its digits.
                 assert!(!raw.contains("aaaaaaaaaaaa"), "{label}: {raw:.120}");
                 assert!(!raw.contains("q\\\"q"), "{label}: {raw:.120}");
+                if matches!(expected, When::NumberToken) {
+                    assert!(
+                        !raw.contains("1111111111111111"),
+                        "{label}: digits echoed: {raw:.160}"
+                    );
+                }
                 assert_eq!(&parser_message(&raw), &raw);
             }
         }
+
+        // A private key counts only as the FIRST key of its object. In any other
+        // position it is an ordinary string key: the value stays a string, and
+        // nothing parses it.
+        let second = format!(
+            "{{\"a\":1,\"{NUMBER}\":{}}}",
+            serde_json::to_string(&long).unwrap()
+        );
+        let value: serde_json::Value = serde_json::from_str(&second).unwrap();
+        assert_eq!(value[NUMBER].as_str().map(str::len), Some(long.len()));
+        assert_eq!(value.get("a"), Some(&serde_json::Value::from(1)));
+        // As the first key of a NESTED object it is honoured exactly as at the
+        // top level.
+        let nested_object = format!(
+            "{{\"a\":{{\"{NUMBER}\":{}}}}}",
+            serde_json::to_string(&long).unwrap()
+        );
+        let got = serde_json::from_str::<serde_json::Value>(&nested_object)
+            .err()
+            .map(|e| e.to_string());
+        if active.number {
+            assert_eq!(got.as_deref(), Some("invalid number at line 1 column 1"));
+        } else {
+            assert_eq!(got, None, "keys active: {active:?}");
+        }
+
+        // Nesting `RawValue` inside `RawValue`: every level escapes the one it
+        // holds, so the size nearly doubles per level. Model a level by its
+        // counts of backslashes, quotes and other bytes — the model is checked
+        // against real nesting for shallow depths, so no large string is built.
+        // The map is monotone in all three counts and the empty leaf is the
+        // smallest, so the empty leaf bounds EVERY leaf from below.
+        let model = |depth: usize, leaf: (usize, usize, usize)| {
+            let (mut backslashes, mut quotes, mut other) = leaf;
+            for _ in 0..depth {
+                // escaping doubles every backslash and adds one before every
+                // quote; wrapping adds `{"<key>":"` and `"}`: 4 quotes, key + 3
+                (backslashes, quotes, other) =
+                    (2 * backslashes + quotes, quotes + 4, other + RAW.len() + 3);
+            }
+            backslashes + quotes + other
+        };
+        for depth in 0..=12 {
+            assert_eq!(
+                model(depth, (0, 0, 1)),
+                doc_at(depth, "1").len(),
+                "depth {depth}"
+            );
+        }
+        assert_eq!(model(16, (0, 0, 1)), 262_669);
+        assert_eq!(model(20, (0, 0, 1)), 4_194_961);
+        let cap = crate::safetensors::MAX_HEADER_BYTES as usize;
+        assert!(model(24, (0, 0, 0)) < cap, "{}", model(24, (0, 0, 0)));
+        assert!(model(25, (0, 0, 0)) >= cap, "{}", model(25, (0, 0, 0)));
     }
 }

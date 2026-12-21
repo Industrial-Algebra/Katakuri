@@ -55,7 +55,7 @@ use std::collections::BTreeMap;
 
 /// Maximum accepted header length in bytes (DoS guard; matches the
 /// reference implementation's bound).
-const MAX_HEADER_BYTES: u64 = 100_000_000;
+pub(crate) const MAX_HEADER_BYTES: u64 = 100_000_000;
 
 // ── Dtype ─────────────────────────────────────────────────────────
 
