@@ -156,9 +156,12 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// fails with a fixed syntax phrase (`expected value`, `trailing
 /// characters`, `trailing comma`, `EOF while parsing a value`, `number out
 /// of range`, `invalid number`, …); a string that IS JSON is reparsed under
-/// the same feature, range and depth limits as the document itself — nested
-/// 128 deep is `recursion limit exceeded at line 1 column 128` (127 parses),
-/// and valid JSON `1e999` is `number out of range` — and an inner
+/// the same feature, range and depth limits as the document itself, each
+/// parse counting its own depth and reporting the reparsed text's OWN
+/// coordinates, bounded by that text's length — itself never more than the
+/// document's. Nested 128 deep is `recursion limit exceeded at line 1
+/// column 128` (127 parses), and valid JSON `1e999` is `number out of
+/// range`. And an inner
 /// document carrying a private key behaves as the outer one — its type
 /// error is raised BEFORE trailing garbage is reached (a string holding
 /// `{"…RawValue":42} x` gives ``invalid type: integer `42`, …``, although it
@@ -1557,8 +1560,11 @@ mod parser_message_tests {
     ///   serde's fixed syntax phrases (`expected value`, `EOF while parsing a
     ///   value`, `trailing characters`, `trailing comma`, `number out of
     ///   range`, …); a string that IS JSON is reparsed under the same
-    ///   feature, range and depth limits as the document itself (127 levels
-    ///   of nesting parse, 128 do not); and an inner document carrying a
+    ///   feature, range and depth limits as the document itself, each parse
+    ///   counting its own depth and reporting the reparsed text's own
+    ///   coordinates, bounded by that text's length (127 levels of nesting
+    ///   parse, 128 do not; the column is the string's, not the document's);
+    ///   and an inner document carrying a
     ///   private key behaves as if it were the outer one — its type error is
     ///   raised BEFORE trailing garbage is reached, so `{"…RawValue":42} x`
     ///   is ``invalid type: integer `42`, …`` although it is not valid JSON
@@ -2041,6 +2047,42 @@ mod parser_message_tests {
             } else {
                 assert_eq!(got, None, "keys active: {active:?}: {doc}");
             }
+        }
+
+        // The reparse counts its OWN depth, and reports ITS OWN coordinates:
+        // a document nested 100 deep that holds a string nested 100 deep
+        // parses — 200 levels in all, where the document alone is stopped at
+        // its 128th — and the string's 128th level is still refused, at the
+        // same limit as the document's, reporting the STRING's column 128 —
+        // the document's 263rd byte, but counted from the string's start.
+        let inner_text =
+            |levels: usize| format!("\"{}0{}\"", "[".repeat(levels), "]".repeat(levels));
+        let nested = |levels: usize| {
+            format!(
+                "[{}{{\"{RAW}\":{}}}]{}",
+                "[".repeat(100),
+                inner_text(levels),
+                "]".repeat(100)
+            )
+        };
+        if active.raw_value {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&nested(100)).is_ok(),
+                "each parse counts its own depth"
+            );
+            let document = nested(128);
+            let failing_byte = 100 + 2 + RAW.len() + 2 + 1 + 128;
+            assert!(
+                document.as_bytes()[failing_byte - 1] == b'[',
+                "{failing_byte}"
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&document)
+                    .err()
+                    .map(|e| e.to_string()),
+                // the string's own 128th byte, not the document's
+                Some("recursion limit exceeded at line 1 column 128".to_string())
+            );
         }
 
         // Nesting `RawValue` inside `RawValue`: every level escapes the one it

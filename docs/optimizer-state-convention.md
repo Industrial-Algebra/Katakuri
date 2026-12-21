@@ -300,11 +300,13 @@ Do not reason about *when* a value comes through unchanged: identity is
   the FIRST error wins: text that is not JSON fails with a fixed phrase (a
   syntax phrase, `number out of range`, `invalid number`); a string that IS
   JSON is reparsed under the same feature, range and depth limits as the
-  document itself — nested 128 deep is `recursion limit exceeded at line 1
-  column 128` (127 parses), and valid JSON `1e999` is `number out of
-  range`; an inner
-  document carrying a private key behaves as the outer one, and its type
-  error is raised before trailing garbage is reached — a string holding
+  document itself, each parse counting its own depth and reporting the
+  reparsed text's own coordinates, bounded by that text's length — itself
+  never more than the document's. Nested 128 deep is `recursion limit
+  exceeded at line 1 column 128` (127 parses), and valid JSON `1e999` is
+  `number out of range`; an inner document carrying a
+  private key behaves as the outer one, and its type error is raised before
+  trailing garbage is reached — a string holding
   `{"…RawValue":42} x` gives ``invalid type: integer `42`, …`` although it
   is not valid JSON — so an inner scalar may be echoed, as a bounded
   literal, never as the string that contained it. Only the first key of an
