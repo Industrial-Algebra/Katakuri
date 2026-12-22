@@ -5,6 +5,45 @@ All notable changes to Katakuri are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] — Unreleased
+
+Additive minor bump: the frozen optimizer-state checkpoint convention
+(wishlist W4) and its validation half — the `katakuri::optimizer` surface
+Amari's learned rewrite consumes, under `std` + `digest`. Katakuri still
+never computes: this is convention + validation only, with no optimizer
+math (the non-goals stand).
+
+### Added — S6: optimizer-state checkpoint convention (W4)
+
+- `docs/optimizer-state-convention.md` — the frozen v1 convention:
+  `.adamw.m` / `.adamw.v` suffixes namespaced per parameter, moments with
+  the parameter's dtype and layout, `optimizer_state_version = 1`,
+  `optimizer = "adamw"` and `step` (u64) in the metadata, lexicographic
+  canonical tensor order, all-or-nothing completeness.
+- `optimizer` (`std` + `digest`): `load_optimizer_state`, and
+  `validate_optimizer_state` composing the S5 `TrustPolicy` seam (never
+  bypassing it); `expected_optimizer_tensors(&MlpSpec)`; the value-blind
+  `OptimizerState` view (`parse`, `metadata`, `tensors`, `tensor`);
+  `ValidatedOptimizerState` (`moments_for`, `canonical_data_bytes`); the
+  name helpers (`MomentKind`, `moment_name`, `split_moment_name`); and the
+  typed `OptimizerStateError`. Accepted artifact shapes: moments only, or
+  the full parameter set beside the full moment set — a partial weight set
+  is a typed error (`PartialParameters`), never an inference.
+- Bounded diagnostics for optimizer-state rejections (`bounded_excerpt`,
+  `shape_excerpt`, `name_list_excerpt`), and semantic rather than
+  byte-level spec comparison (PR #22, review rounds 1–2).
+
+### Fixed
+
+- `digest`: two intra-doc links to `hub` resolved only with the `hub`
+  feature on. Strict rustdoc (`-D warnings`) is now clean under
+  `std,digest` — the configuration downstream consumers build with.
+
+### Internal
+
+- CI: merged review threads are ingested into the org memory wall when a
+  PR closes (PR #24). No library change.
+
 ## [0.2.0] — 2026-10-20
 
 Additive minor bump: MLP architecture specs (wishlist W1), validated
