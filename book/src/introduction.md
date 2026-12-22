@@ -68,6 +68,14 @@ and lifecycle obligations remain Zunesha's.
 
 ## Status
 
+`0.3.0` adds S6 — the frozen optimizer-state checkpoint convention and its
+validator. `katakuri::optimizer` (under `std` + `digest`) loads AdamW moments
+beside a parameter set, all-or-nothing, through the same trust policy as S5's
+checkpoint loading. Katakuri still never computes: it defines and checks the
+convention, and leaves the optimizer math to its consumer. The convention is
+specified in
+[`docs/optimizer-state-convention.md`](https://github.com/Industrial-Algebra/Katakuri/blob/main/docs/optimizer-state-convention.md).
+
 `0.2.0`: slices S1 (safetensors), S2 (tokenizer), S3 (model specs), S4
 (hub), and S5 (MLP specs + validated checkpoints) are complete. The first
 four replaced candle and `hf-hub` in Ijima's embedding path — the tokenizer
