@@ -56,8 +56,10 @@ fn permissive_policy() -> TrustPolicy {
 
 /// A fresh directory under the platform's temporary root. A root near the
 /// platform's path limit leaves no room for the directories and fixtures
-/// made under it: under such a root this suite's failures all come from
-/// this helper — at `create_dir_all`, or when writing a fixture inside.
+/// made under it: measured at a 4,054-byte root under Linux, every failure
+/// of this suite came from this helper — at `create_dir_all`, or when
+/// writing a fixture inside. That is one length's measurement, not a rule
+/// about every near-limit root.
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1416,11 +1418,13 @@ fn name_list_excerpt_bounds_each_name() {
 // PR #22 bounded every convention-own variant; the S5 passthrough
 // (`OptimizerStateError::Checkpoint`) was reported there and deferred to
 // this slice. These controls drive `load_optimizer_state` end-to-end with a
-// ~100 KB adversarial input at each untrusted-text producer on the S5 side
-// and assert the same invariant the convention-own variants already carry:
-// the rendered diagnostic is small, one line, and stamps the true length.
-// They FAILED on the pre-#23 tree (the passthrough quoted its input
-// verbatim) and pass once the checkpoint-side constructors bound their text.
+// ~100 KB adversarial input at the untrusted-text producers named below and
+// assert the same invariant the convention-own variants already carry: the
+// rendered diagnostic is small, one line, and stamps the true length. All
+// but the header-parse guard — which passed on the pre-#23 tree too, a
+// `Value` parse echoing no key — FAILED there (the passthrough quoted its
+// input verbatim); all pass once the checkpoint-side constructors bound
+// their text.
 
 /// Rewrite (or add) one entry of a built artifact's safetensors header,
 /// leaving the data section in place — for adversarial headers S1 rejects
@@ -1591,20 +1595,23 @@ fn issue23_metadata_reason_is_bounded_through_the_passthrough() {
 
 #[test]
 fn issue23_overlapping_tensor_names_are_bounded_through_the_passthrough() {
-    // S1 `OverlappingTensors { first, second }` quotes BOTH names verbatim.
-    // A second tensor claiming a span that overlaps an existing one makes S1
-    // reject during parse — before any convention code — with the unknown
-    // (huge) name in `second`.
+    // S1 `OverlappingTensors { first, second }` used to quote BOTH names
+    // verbatim; each is a bounded excerpt now. A second tensor claiming a
+    // span that overlaps a first one makes S1 reject during parse — before
+    // any convention code — with the second one's name in `second` and the
+    // first one's in `first`.
     //
     // PR #25 round 1 (P2): the first version only exercised `second` — a
     // reverted `first` bound survived. ASYMMETRIC fixture: two DIFFERENT
     // long names (`f…` at [0,4), `s…` at [2,6)) in a header that holds
     // nothing else, so each field carries its own witness, and BOTH fields
-    // are asserted to be bounded and to carry their own true length.
+    // are asserted to be bounded and to carry their own true length. Both
+    // names have the same length; only the letter tells them apart.
     let spec = spec(2, &[3], "relu");
     let first = "f".repeat(100_000);
     let second = "s".repeat(100_000);
-    // A header with exactly these two entries: first at [0,4), second at [2,6).
+    // A header with exactly three entries: these two, first at [0,4), second
+    // at [2,6), and an empty `__metadata__`.
     let header = json!({
         &first: { "dtype": "F32", "shape": [1], "data_offsets": [0, 4] },
         &second: { "dtype": "F32", "shape": [1], "data_offsets": [2, 6] },
@@ -1678,7 +1685,9 @@ fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
 // ── Round 1 review (PR #25): the exhaustive-index controls ─────────
 //
 // Round 1 found five producer classes the first pass missed. Each control
-// below was RED at 05d33ce (the r1 HEAD) and is named for its class. The
+// below was RED at 05d33ce (the r1 HEAD) and is named for its class — all
+// but `r1_valid_digests_and_absent_render_unchanged_in_a_mismatch`, which
+// was green there and guards the other direction. The
 // r1 evidence directory (/tmp/katakuri-pr25-r1.*/witness) holds the probes
 // these are ported from.
 
@@ -1809,7 +1818,8 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     let spec = spec(2, &[3], "relu");
     let dir = temp_dir("r1-path");
     let path = dir.join("p".repeat(100_000));
-    // A path the OS refuses → CheckpointIo (the open fails) under either policy.
+    // A path the OS refuses → CheckpointIo under either policy: at the
+    // open under the permissive policy, before it under the strict one.
     let io = load_optimizer_state(&path, &permissive_policy(), &spec)
         .expect_err("nonexistent path must fail");
     assert!(matches!(
@@ -1838,8 +1848,7 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     // one over the cap
     // that still names this directory: no such component at all when the
     // directory is over it already, else just enough of them. If even that
-    // is refused, the directory case cannot be built there; it is skipped,
-    // and says so. (PR #25 round 10, P2: a fixed 1,200 components assumed a
+    // is refused for its length, the directory case is skipped, and says so. (PR #25 round 10, P2: a fixed 1,200 components assumed a
     // short temporary root. Round 11, P2: "just enough" was one component
     // more than needed, and on a 4,052-byte TMPDIR — whose own directory,
     // 4,094 bytes, was usable — it skipped.)
@@ -1857,24 +1866,31 @@ fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
     #[cfg(unix)]
     if let Err(refused) = &resolved {
         // Refused for its LENGTH, and for nothing else: the directory
-        // resolves and is SEARCHABLE — a short child of it that does not
-        // exist is reported missing, not denied — and the refusal is the
-        // OS's own "file name too long" code. Anything else fails this
-        // test. (PR #25 round 12, P2: the two refusals were only compared
-        // with each other, and a directory the process cannot search —
-        // created with mode 0666 under `umask 0111` — made both fail alike,
-        // with `EACCES`.) Neither check needs `io::ErrorKind::InvalidFilename`,
-        // which is newer than this crate's MSRV (round 11, P2); `libc` is a
-        // dependency of the `digest` feature on Unix.
+        // resolves and is SEARCHABLE — `access(2)` with `X_OK` on the
+        // directory's OWN spelling says so — and the refusal is the OS's own
+        // "file name too long" code. Anything else fails this test. (PR #25
+        // round 12, P2: the two refusals were only compared with each other,
+        // and a directory the process cannot search — created with mode
+        // 0666 under `umask 0111` — made both fail alike, with `EACCES`.
+        // Round 13, P2: the searchability check looked up a child of the
+        // directory, which lengthens the spelling by two bytes, and a
+        // directory within two bytes of the platform's limit — 4,094 or
+        // 4,095 bytes on Linux — failed here instead of skipping; a check
+        // on the directory itself adds nothing.) Neither check needs
+        // `io::ErrorKind::InvalidFilename`, which is newer than this
+        // crate's MSRV (round 11, P2); `libc` is a dependency of the
+        // `digest` feature on Unix.
         assert!(
             std::fs::symlink_metadata(&dir).is_ok(),
             "the directory exists; only the length of a longer spelling of it can be refused"
         );
-        let child = std::fs::symlink_metadata(dir.join("n")).expect_err("no such entry");
+        let cdir = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()))
+            .expect("a temporary path holds no NUL");
         assert_eq!(
-            child.kind(),
-            std::io::ErrorKind::NotFound,
-            "the directory must be searchable, or its long spelling is refused for another reason: {child}"
+            unsafe { libc::access(cdir.as_ptr(), libc::X_OK) },
+            0,
+            "the directory must be searchable, or its long spelling is refused for another reason: {}",
+            std::io::Error::last_os_error()
         );
         assert_eq!(
             refused.raw_os_error(),
@@ -1979,7 +1995,8 @@ fn r5_stray_continuation_after_a_valid_character_through_both_loaders() {
 
 #[test]
 fn r2_name_list_excerpt_is_bounded_in_rendered_bytes() {
-    // Budget = 1024 − 48 (widest remainder clause) = 976 B. Each entry is a
+    // Budget = 1024 − 48 (reserved for the remainder clause; the widest
+    // clause at these counts is 35) = 976 B. Each entry is a
     // bounded excerpt + 2 B per `, ` join.
     //
     // Four DISTINCT 64-byte control-char names (a 2-digit marker at offset
@@ -2011,7 +2028,9 @@ fn r2_name_list_excerpt_is_bounded_in_rendered_bytes() {
 fn r2_malformed_spec_stamp_reports_the_original_input_length_not_an_intermediate() {
     // model.rs bounds the offending value into MlpSpecParse.detail with its
     // true length; re-bounding that detail in optimizer.rs stamped the
-    // INTERMEDIATE length (165) instead of the original (100000).
+    // INTERMEDIATE length instead of the original (100000) — 138 bytes for
+    // this fixture's `model_type`, measured at 9277392; 165 is the
+    // `hidden_activation` fixture's (round 13, P2: this said 165).
     let spec = spec(2, &[3], "relu");
     let mut bad = spec_json(2, &[3], "relu");
     bad["model_type"] = json!("x".repeat(100_000));
@@ -2032,15 +2051,17 @@ fn r2_malformed_spec_stamp_reports_the_original_input_length_not_an_intermediate
         "ORIGINAL length: {detail}"
     );
     assert!(
-        !detail.contains("(165 bytes)"),
+        !detail.contains("(138 bytes)"),
         "no intermediate stamp: {detail}"
     );
 }
 
-// ── Rounds 2 + 4: every untrusted channel, through BOTH loaders ──────────
+// ── Rounds 2 + 4: twelve untrusted channels, through BOTH loaders ───────
 //
-// For each channel a checkpoint file controls, start from an artifact that is
-// VALID FOR THAT LOADER, corrupt exactly one channel with a 100 KB payload,
+// For each of the twelve channels listed below (an unrecognised `dtype` and
+// an unknown tensor-field key are not among them: the `issue23_*` controls
+// above take those), start from an artifact that is VALID FOR THAT LOADER,
+// corrupt exactly one channel with a 100 KB payload,
 // and assert (a) the variant that must fire and (b) the COMPLETE Display is
 // within the cap and on one line. (PR #25 round 4, P2: the first version fed
 // checkpoint-shaped fixtures to both loaders, so most optimizer calls failed

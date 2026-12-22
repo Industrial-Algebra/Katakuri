@@ -163,8 +163,10 @@ pub fn bounded_excerpt(text: &str) -> String {
 /// L column C`, reported just after the opening delimiter that brings the
 /// nesting depth to 128, in the reparsed text's own bytes and lines: for
 /// nested arrays with nothing before them, line 1, column 128 (127 levels
-/// parse). Whitespace, or a completed sibling, before that delimiter moves
-/// the column and not the depth. A
+/// parse). What comes before that delimiter moves the position as it moves
+/// any byte count — on the same line, the column; across a newline, the
+/// line — and a completed sibling CONTAINER (an opening delimiter with no
+/// net depth) does not move the depth. A
 /// number that overflows f64, `1e999`, is `number out of range` unless
 /// `arbitrary_precision` is on, when it parses. And an inner document
 /// carrying a private key behaves as the outer one — its type
@@ -1226,7 +1228,9 @@ mod parser_message_tests {
         assert!(stats.longest <= SAMPLED_MAX);
         // Which keys are active decides how many documents fail and how many
         // echo a literal. Detected by sentinels, then asserted exactly: a new
-        // echo path — or a lost one — cannot pass silently.
+        // echo under a private key — or a lost one — changes these counts.
+        // (A new fixed phrase elsewhere in serde's messages is not seen
+        // here: the documents, not every message, are what is enumerated.)
         let active = active_keys();
         let (records, echoes) = match (active.number, active.raw_value) {
             (false, false) => (78, 0),
@@ -1628,10 +1632,11 @@ mod parser_message_tests {
     ///   feature, range and depth limits as the document itself, each parse
     ///   counting its own depth and reporting the reparsed text's own
     ///   coordinates, bounded by that text's length (127 levels of nesting
-    ///   parse, 128 do not). The position is the one `parser_message`
-    ///   documents: just after the opening delimiter that brings the depth
-    ///   to 128. The table at the end of this test pins it for arrays,
-    ///   objects, a leading space, a newline and completed siblings.
+    ///   parse, 128 do not). The position is the one the rustdoc on
+    ///   `MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES` states: just after the
+    ///   opening delimiter that brings the depth to 128. The table at the
+    ///   end of this test pins it for arrays, objects, a leading space, a
+    ///   newline and completed siblings.
     ///   `1e999` is out of range only without `arbitrary_precision`; and an inner document carrying a
     ///   private key behaves as if it were the outer one — its type error is
     ///   raised BEFORE trailing garbage is reached, so `{"…RawValue":42} x`
@@ -2204,11 +2209,12 @@ mod parser_message_tests {
             // 128th opening delimiter", which a completed sibling before
             // the arrays makes false): the position is just after the
             // opening delimiter that brings the DEPTH to 128. A completed
-            // sibling is an opening delimiter that adds no depth; leading
-            // whitespace is no delimiter at all. Each row's hand-written
+            // sibling CONTAINER is an opening delimiter with no net depth;
+            // leading whitespace is no delimiter at all, and a newline in it
+            // moves the position to the next line. Each row's hand-written
             // position is what the depth count must produce, and what serde
-            // must report — on the bare text, and inside the document
-            // through both parsers.
+            // must report — inside the document through both parsers, and
+            // on the bare text through `from_str` alone.
             let at_depth_128 = |text: &str| {
                 let (mut depth, mut line, mut line_start) = (0isize, 1usize, 0usize);
                 for (i, b) in text.bytes().enumerate() {

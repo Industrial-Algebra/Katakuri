@@ -871,7 +871,7 @@ fn issue23_layout_mismatch_quotes_only_a_bounded_name() {
 fn r1_many_short_unexpected_names_are_budgeted_in_the_aggregate() {
     // 100 individually-bounded names made a 2,523-byte, 100-line error:
     // bounded per entry is not bounded in aggregate. The detail must stay
-    // under the cap, be one line (the join is escaped/indented), and say how
+    // under the cap, be one line (entries are joined with `; `), and say how
     // many problems were omitted.
     use katakuri::error::MAX_DIAGNOSTIC_EXCERPT_BYTES;
     let spec_ = spec(2, &[3], "relu");
@@ -1095,7 +1095,8 @@ fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
     // Plain ASCII: 62×x + 2 digits = a 64-byte name → an entry is 84 B:
     //   84 + 9 × 86 = 858 ≤ 940, an eleventh needs 86 more → 944 > 940.
     // Exactly 10 render, 90 are omitted. (The round-2 insertion-count budget
-    // of 16 would have rendered 16 and been 1,398 B.)
+    // of 16 would have shown 16 of these 100 — at 9277392, 1,446 B with the
+    // remainder clause; given only 16 inputs, 1,398 B.)
     let error = layout_mismatch_with_extras(100, |i| format!("{}{i:02}", "x".repeat(62)));
     assert_layout_detail(&error, 100, 10, 90);
 
@@ -1104,8 +1105,11 @@ fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
     let error = layout_mismatch_with_extras(100, |i| format!("t{i:02}"));
     assert_layout_detail(&error, 100, MAX_LAYOUT_PROBLEMS, 100 - MAX_LAYOUT_PROBLEMS);
 
-    // Mixed sizes (order-dependent): the bound and the invariant hold even
-    // where the exact split is not hand-derivable.
+    // Mixed sizes. The entries sort by name, so the control-heavy ones come
+    // first: 394 bytes each — two with their join make 790 of the 940-byte
+    // budget, and a third would not fit — then the plain ones, 84 each and
+    // 86 with a join. Three render and 97 are omitted (measured at d96c6b8;
+    // the assertion below requires only a split between 3 and 10).
     let error = layout_mismatch_with_extras(100, |i| {
         if i % 2 == 0 {
             format!("{}{i:02}", "x".repeat(62))
@@ -1205,9 +1209,12 @@ fn r4_declared_hash_having_the_correct_digest_as_a_prefix_is_rejected() {
 /// is derived from the SPEC (not from the file) are classed "equivalent" —
 /// unobservable. That holds only while every spec-derived name is at most 64
 /// bytes of plain ASCII without `'`, `"` or `\`, and every spec-derived shape
-/// has rank ≤ `MAX_DIAGNOSTIC_SHAPE_DIMS`. Pin that precondition: a change to
-/// the name grammar or to `MlpSpec`'s fields then fails here and re-opens the
-/// classification, instead of silently making those sites load-bearing.
+/// has rank ≤ `MAX_DIAGNOSTIC_SHAPE_DIMS`. Pin that precondition for the
+/// layouts sampled below — 0, 1, 8, 64 and 1,024 layers, so layer indices
+/// up to 1,023: a change to the name grammar within them, or to `MlpSpec`'s
+/// fields, fails here and re-opens the classification, instead of silently
+/// making those sites load-bearing. A change that first appears past the
+/// last sampled layer is not seen here.
 #[test]
 fn r4_spec_derived_names_and_shapes_cannot_need_bounding() {
     use katakuri::error::{

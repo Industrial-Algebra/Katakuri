@@ -307,9 +307,11 @@ Do not reason about *when* a value comes through unchanged: identity is
   never more than the document's. Nested 128 levels deep is `recursion
   limit exceeded at line L column C`, reported just after the opening
   delimiter that brings the nesting depth to 128 (127 levels parse); for
-  nested arrays with nothing before them, line 1, column 128 — whitespace
-  or a completed sibling before that delimiter moves the column and not
-  the depth — and a number that overflows f64, `1e999`, is
+  nested arrays with nothing before them, line 1, column 128 — what comes
+  before that delimiter moves the position as it moves any byte count, on
+  the same line the column and across a newline the line, while a
+  completed sibling container, an opening delimiter with no net depth,
+  does not move the depth — and a number that overflows f64, `1e999`, is
   `number out of range` unless `arbitrary_precision` is on, when it
   parses; an inner document carrying a
   private key behaves as the outer one, and its type error is raised before
@@ -390,8 +392,9 @@ Five lessons are folded in:
   is a 100 KB diagnostic; report the value's kind and size, never its
   contents.
 - *An entry-counted cap is not a byte cap.* `escape_debug` grows one `char`
-  to as much as 10 bytes, so 16 "bounded" control-character names were
-  6,406 bytes; aggregate budgets count rendered bytes (PR #25 round 2).
+  to as much as 10 bytes, so 16 shown of 100 "bounded" control-character
+  names were 6,406 bytes; aggregate budgets count rendered bytes (PR #25
+  round 2).
 - *The declared side of a hash comparison is attacker-chosen.* Compare the
   full strings — a truncated compare would let two oversized declarations
   collide — and bound only the rendering.

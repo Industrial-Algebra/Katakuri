@@ -534,8 +534,9 @@ pub(crate) fn check_metadata_convention(
 /// The budget, in **rendered bytes**, for one
 /// [`KatakuriError::WeightLayoutMismatch`] diagnostic — the COMPLETE
 /// `Display` output, variant prefix included (PR #25 round 2, P1: a budget
-/// counted in *entries* let 16 control-character names expand to 6,406
-/// bytes, because `escape_debug` grows one `char` to as much as 10).
+/// counted in *entries* let 16 shown of 100 control-character names expand
+/// to 6,406 bytes, because `escape_debug` grows one `char` to as much as
+/// 10).
 ///
 /// This is a public constant so a consumer can size a log line against it.
 pub const MAX_LAYOUT_DIAGNOSTIC_BYTES: usize = 1024;
@@ -579,7 +580,6 @@ fn validate_layout(spec: &MlpSpec, parsed: &SafeTensors<'_>) -> Result<(), Katak
     let mut problems: Vec<String> = Vec::new();
     let mut omitted = 0usize;
 
-    // Budget is applied at insertion, so no allocation ever exceeds the cap.
     // Budget is applied at insertion in RENDERED bytes, counting the `; `
     // join, the Display prefix and the reserved remainder clause — so the
     // complete `Display` never exceeds `MAX_LAYOUT_DIAGNOSTIC_BYTES`.
@@ -934,7 +934,7 @@ mod path_excerpt_tests_r2 {
                 &[0x80],
                 format!("{FFFD}{}", x(63)),
             ), // 😸, then a stray: neither split nor included
-            (&[0xE4, 0xB8, 0xAD], &[0x80], format!("{FFFD}{}", x(63))), // 国, then a stray
+            (&[0xE4, 0xB8, 0xAD], &[0x80], format!("{FFFD}{}", x(63))), // 中, then a stray
             (&[0xC3, 0xA9], &[0x80], format!("{FFFD}{}", x(63))),       // é, then a stray
             (&[0xC3], &[0xA9], format!("é{}", x(63))), // a genuine 2-byte split: aligned
             (&[0xF0, 0x9F, 0x98], &[0xB8], format!("😸{}", x(63))), // a genuine 4-byte split: aligned
