@@ -77,11 +77,13 @@
 //! because this module is file I/O plus digest verification on top of it.
 
 use crate::checkpoint::{
-    META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, ParsedTensor, TrustPolicy,
-    check_metadata_convention, data_section, read_checkpoint,
+    META_SPEC, ParsedTensor, TrustPolicy, check_metadata_convention, data_section, read_checkpoint,
+    verify_model_hash, verify_schema_hash,
 };
-use crate::digest::artifact_sha256;
 use crate::error::{KatakuriError, NonfiniteKind};
+pub use crate::error::{
+    MAX_DIAGNOSTIC_EXCERPT_BYTES, MAX_DIAGNOSTIC_SHAPE_DIMS, bounded_excerpt, shape_excerpt,
+};
 use crate::model::MlpSpec;
 use crate::safetensors::{Dtype, SafeTensors};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,15 +116,6 @@ pub const OPTIMIZER_ADAMW: &str = "adamw";
 /// The one convention version this module validates.
 pub const OPTIMIZER_STATE_VERSION: u32 = 1;
 
-/// Byte cap on untrusted text quoted into a diagnostic (the
-/// `MAX_DIAGNOSTIC_NAME_BYTES` doctrine: a rejection never copies an
-/// unbounded input just to say "rejected").
-///
-/// Metadata values and tensor names come straight out of the file, and a
-/// safetensors header is allowed to be 100 MB. Quoting one verbatim turns a
-/// one-line rejection into a 100 KB allocation (PR #22 round 1, P2a).
-pub const MAX_DIAGNOSTIC_EXCERPT_BYTES: usize = 64;
-
 /// Largest number of names rendered into a diagnostic list.
 ///
 /// A missing-name list is *not* spec-grammar-bounded: [`MlpSpec`]'s fields
@@ -131,84 +124,37 @@ pub const MAX_DIAGNOSTIC_EXCERPT_BYTES: usize = 64;
 /// many entries and stamped with the true remainder.
 pub const MAX_DIAGNOSTIC_NAME_LIST: usize = 4;
 
-/// Largest shape rank rendered into a diagnostic.
-///
-/// S1 does not bound a shape's rank — `[1, 1, … 1]` (100,000 dims) is a legal
-/// shape with a 4-byte span — so `{:?}` of an untrusted shape is as unbounded
-/// as an untrusted string. Rendered shapes keep at most this many dims and
-/// stamp the true rank.
-pub const MAX_DIAGNOSTIC_SHAPE_DIMS: usize = 8;
-
-/// Render untrusted text for a diagnostic.
-///
-/// At most [`MAX_DIAGNOSTIC_EXCERPT_BYTES`] input bytes are kept (truncated on
-/// a UTF-8 boundary, so multi-byte characters are never split), control
-/// characters are escaped so a diagnostic stays one line, and a truncated
-/// excerpt is stamped with the input's true byte length. Short printable
-/// input is returned unchanged.
-///
-/// Bounded output: escaping can expand one control character to as much as
-/// `\u{10ffff}`, so the result is at most
-/// `MAX_DIAGNOSTIC_EXCERPT_BYTES × 10 + ~32` bytes.
-#[must_use]
-pub fn bounded_excerpt(text: &str) -> String {
-    let (kept, truncated) = if text.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES {
-        (text, false)
-    } else {
-        let mut end = MAX_DIAGNOSTIC_EXCERPT_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        (&text[..end], true)
-    };
-    let mut out = String::with_capacity(kept.len() + 32);
-    out.extend(kept.chars().flat_map(char::escape_debug));
-    if truncated {
-        let true_len = format!("... ({} bytes)", text.len());
-        out.push_str(&true_len);
-    }
-    out
-}
-
-/// Render a shape for a diagnostic: at most [`MAX_DIAGNOSTIC_SHAPE_DIMS`]
-/// dims, with the true rank stamped when truncated (`[1, 1, ...] (100000
-/// dims)`). Short shapes render exactly as `{:?}` renders them.
-#[must_use]
-pub fn shape_excerpt(shape: &[usize]) -> String {
-    let shown = shape.len().min(MAX_DIAGNOSTIC_SHAPE_DIMS);
-    let mut out = String::with_capacity(8 * 8 + 24);
-    out.push('[');
-    for (index, dim) in shape[..shown].iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&dim.to_string());
-    }
-    if shape.len() > shown {
-        let tail = format!(", ...] ({} dims)", shape.len());
-        out.push_str(&tail);
-    } else {
-        out.push(']');
-    }
-    out
-}
+/// The rendered-byte budget for a [`name_list_excerpt`] — the COMPLETE
+/// output, remainder clause included (PR #25 round 2, P2: an entry-counted
+/// cap let 4 control-character names expand to 1,542 bytes).
+pub const MAX_NAME_LIST_DIAGNOSTIC_BYTES: usize = 1024;
 
 /// Render a list of names for a diagnostic: at most
-/// [`MAX_DIAGNOSTIC_NAME_LIST`] entries, each bounded by [`bounded_excerpt`],
-/// then `... and N more` with the true remainder.
+/// [`MAX_DIAGNOSTIC_NAME_LIST`] entries AND at most
+/// [`MAX_NAME_LIST_DIAGNOSTIC_BYTES`] rendered bytes — whichever binds first
+/// — each entry a [`bounded_excerpt`], then `... and N more` with the true
+/// remainder.
 ///
 /// Provenance-free by construction: it holds no matter how the list was
 /// produced, which is the point — a spec is a public struct, not a
 /// parse-validated document.
 #[must_use]
 pub fn name_list_excerpt(names: &[&str]) -> String {
-    let shown = names.len().min(MAX_DIAGNOSTIC_NAME_LIST);
-    let mut out = String::with_capacity(shown * (MAX_DIAGNOSTIC_EXCERPT_BYTES + 2) + 32);
-    for (index, name) in names[..shown].iter().enumerate() {
-        if index > 0 {
+    let mut out = String::with_capacity(MAX_NAME_LIST_DIAGNOSTIC_BYTES + 64);
+    // Reserve for the widest remainder clause so the COMPLETE output fits.
+    let budget = MAX_NAME_LIST_DIAGNOSTIC_BYTES - 48;
+    let mut shown = 0usize;
+    for name in names.iter().take(MAX_DIAGNOSTIC_NAME_LIST) {
+        let excerpt = bounded_excerpt(name);
+        let cost = excerpt.len() + usize::from(shown > 0) * 2;
+        if shown > 0 && out.len() + cost > budget {
+            break;
+        }
+        if shown > 0 {
             out.push_str(", ");
         }
-        out.push_str(&bounded_excerpt(name));
+        out.push_str(&excerpt);
+        shown += 1;
     }
     if names.len() > shown {
         let tail = format!("... and {} more", names.len() - shown);
@@ -423,9 +369,11 @@ impl OptimizerState {
             let declared = match MlpSpec::from_json(declared) {
                 Ok(parsed) => parsed,
                 Err(KatakuriError::MlpSpecParse { detail }) => {
-                    return Err(OptimizerStateError::MalformedSpecMetadata {
-                        detail: bounded_excerpt(&detail),
-                    });
+                    // `detail` is ALREADY a bounded rendering whose stamp is
+                    // the ORIGINAL input's length (issue #23). Bounding it
+                    // again would truncate that stamp and replace it with an
+                    // intermediate length (PR #25 round 2, P3). Pass through.
+                    return Err(OptimizerStateError::MalformedSpecMetadata { detail });
                 }
                 Err(other) => {
                     // Defensive: `MlpSpec::from_json` only returns
@@ -636,33 +584,13 @@ pub fn load_optimizer_state(
 
     let validated = state.validate_optimizer_state(spec)?;
 
+    // Hash checks live in `checkpoint` (shared producers with `load_validated`):
+    // full-string comparison, bounded rendering of the declared side.
     if policy.verify_model_hash {
-        let actual = artifact_sha256(data_section(&bytes)?);
-        let expected = state
-            .metadata
-            .get(META_MODEL_HASH)
-            .map_or("<absent>", String::as_str);
-        if expected != actual {
-            return Err(KatakuriError::ModelHashMismatch {
-                expected: expected.to_string(),
-                actual,
-            }
-            .into());
-        }
+        verify_model_hash(&state.metadata, data_section(&bytes)?)?;
     }
     if policy.verify_schema_hash {
-        let actual = artifact_sha256(spec.canonical_json().as_bytes());
-        let expected = state
-            .metadata
-            .get(META_SCHEMA_HASH)
-            .map_or("<absent>", String::as_str);
-        if expected != actual {
-            return Err(KatakuriError::SchemaHashMismatch {
-                expected: expected.to_string(),
-                actual,
-            }
-            .into());
-        }
+        verify_schema_hash(&state.metadata, spec)?;
     }
 
     if policy.reject_nonfinite {
@@ -696,7 +624,7 @@ fn scan_nonfinite(tensors: &[ParsedTensor]) -> Result<(), KatakuriError> {
                 continue;
             };
             return Err(KatakuriError::NonfiniteTensorValue {
-                tensor: tensor.name.clone(),
+                tensor: bounded_excerpt(&tensor.name),
                 which,
             });
         }
@@ -747,6 +675,7 @@ pub enum OptimizerStateError {
     /// other (or neither). Partial optimizer state is never accepted.
     #[error("parameter '{param}' is missing its {moment} tensor")]
     MissingMoment {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The parameter whose moments are incomplete.
         param: String,
         /// Which moment is absent.
@@ -759,6 +688,7 @@ pub enum OptimizerStateError {
     /// parameter.
     #[error("unexpected tensor '{name}' in an optimizer-state checkpoint")]
     UnexpectedTensor {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The unexpected tensor's name.
         name: String,
     },
@@ -768,6 +698,8 @@ pub enum OptimizerStateError {
     /// it — never a partial weight set.
     #[error("ambiguous optimizer-state checkpoint: {detail}")]
     PartialParameters {
+        /// Diagnostic text ending in a `name_list_excerpt` — each name is an excerpt
+        /// and the list is byte-budgeted; lossy, not the raw names.
         /// Which parameter tensors are missing.
         detail: String,
     },
@@ -776,8 +708,11 @@ pub enum OptimizerStateError {
     /// spec's dtype/shape.
     #[error("parameter tensor '{tensor}': {detail}")]
     ParameterMismatch {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The offending parameter tensor.
         tensor: String,
+        /// Diagnostic text; any untrusted value in it is a bounded excerpt
+        /// ([`bounded_excerpt`]) — lossy, not the raw value.
         /// What diverged.
         detail: String,
     },
@@ -803,6 +738,7 @@ pub enum OptimizerStateError {
     /// A moment's dtype differs from its parameter's dtype.
     #[error("moment '{tensor}': wrong dtype (expected {expected:?}, found {actual:?})")]
     MomentDtypeMismatch {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The offending moment tensor.
         tensor: String,
         /// The parameter's dtype.
@@ -814,6 +750,7 @@ pub enum OptimizerStateError {
     /// A required convention metadata key is absent.
     #[error("required optimizer metadata '{key}' is absent")]
     MissingMetadata {
+        /// A constant metadata key name this crate defines — not untrusted text.
         /// The absent metadata key.
         key: String,
     },
@@ -822,8 +759,11 @@ pub enum OptimizerStateError {
     /// as a `u32`, `step` as a `u64`).
     #[error("optimizer metadata '{key}' is malformed: {detail}")]
     MalformedMetadata {
+        /// A constant metadata key name this crate defines — not untrusted text.
         /// The offending metadata key.
         key: String,
+        /// Diagnostic text; any untrusted value in it is a bounded excerpt
+        /// ([`bounded_excerpt`]) — lossy, not the raw value.
         /// What the value should have been.
         detail: String,
     },
@@ -839,6 +779,7 @@ pub enum OptimizerStateError {
     /// `optimizer` names an optimizer this convention does not cover.
     #[error("unsupported optimizer '{found}' (only \"adamw\" is defined)")]
     UnsupportedOptimizer {
+        /// Diagnostic excerpt ([`bounded_excerpt`]) — lossy, not the raw value.
         /// The optimizer name found in metadata.
         found: String,
     },
@@ -849,6 +790,7 @@ pub enum OptimizerStateError {
     /// here.
     #[error("optimizer state does not belong to this model: {detail}")]
     SpecMismatch {
+        /// A fixed message; it carries no untrusted text.
         /// What diverged.
         detail: String,
     },
@@ -858,7 +800,38 @@ pub enum OptimizerStateError {
     /// compared, so it is malformed metadata rather than a disagreement.
     #[error("optimizer metadata 'ia.spec' is not a valid spec: {detail}")]
     MalformedSpecMetadata {
-        /// The parser's bounded description of the divergence.
+        /// The parser's bounded description of the divergence, passed through
+        /// unchanged: a message naming the field and the problem, any offending
+        /// value inside it already a [`bounded_excerpt`].
         detail: String,
     },
+}
+
+#[cfg(test)]
+mod scan_nonfinite_tests {
+    use super::*;
+
+    /// PR #25 round 4 (author self-audit): `scan_nonfinite` reads the FILE's
+    /// tensor names. Through the loader an unexpected name is rejected earlier
+    /// (`validate_optimizer_state`), which shadows this bound — no loader
+    /// witness can show it, and a reordered check would make it load-bearing.
+    /// Call the function directly, where the name is plainly untrusted.
+    #[test]
+    fn r4_nonfinite_scan_bounds_an_untrusted_tensor_name() {
+        let tensors = [ParsedTensor {
+            name: "n".repeat(100_000),
+            dtype: Dtype::F32,
+            shape: vec![1],
+            data: f32::NAN.to_le_bytes().to_vec(),
+        }];
+        let error = scan_nonfinite(&tensors).expect_err("NaN is rejected");
+        let KatakuriError::NonfiniteTensorValue { tensor, which } = &error else {
+            panic!("{error:?}")
+        };
+        assert_eq!(which, &NonfiniteKind::Nan);
+        assert_eq!(tensor, &format!("{}... (100000 bytes)", "n".repeat(64)));
+        let full = error.to_string();
+        assert!(full.len() <= 1024, "{full}");
+        assert!(!full.contains('\n'), "{full}");
+    }
 }

@@ -13,7 +13,7 @@
 
 #![cfg(all(feature = "std", feature = "digest"))]
 
-use katakuri::checkpoint::TrustPolicy;
+use katakuri::checkpoint::{META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, TrustPolicy};
 use katakuri::digest::artifact_sha256;
 use katakuri::error::{KatakuriError, NonfiniteKind};
 use katakuri::model::{Activation, MlpLayerSpec, MlpSpec};
@@ -54,6 +54,10 @@ fn permissive_policy() -> TrustPolicy {
     }
 }
 
+/// A fresh directory under the platform's temporary root. A root near the
+/// platform's path limit leaves no room for the directories and fixtures
+/// made under it: under such a root this suite's failures all come from
+/// this helper — at `create_dir_all`, or when writing a fixture inside.
 fn temp_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1405,4 +1409,872 @@ fn name_list_excerpt_bounds_each_name() {
     let rendered = name_list_excerpt(&[huge.as_str()]);
     assert!(rendered.contains("(100000 bytes)"), "{rendered}");
     assert!(rendered.len() < 512, "{} bytes", rendered.len());
+}
+
+// ── Issue #23: the Checkpoint passthrough is bounded too ───────────
+//
+// PR #22 bounded every convention-own variant; the S5 passthrough
+// (`OptimizerStateError::Checkpoint`) was reported there and deferred to
+// this slice. These controls drive `load_optimizer_state` end-to-end with a
+// ~100 KB adversarial input at each untrusted-text producer on the S5 side
+// and assert the same invariant the convention-own variants already carry:
+// the rendered diagnostic is small, one line, and stamps the true length.
+// They FAILED on the pre-#23 tree (the passthrough quoted its input
+// verbatim) and pass once the checkpoint-side constructors bound their text.
+
+/// Rewrite (or add) one entry of a built artifact's safetensors header,
+/// leaving the data section in place — for adversarial headers S1 rejects
+/// before any convention code runs (dtype strings, unknown fields, non-string
+/// metadata values).
+fn with_header_entry(bytes: &[u8], name: &str, entry: Value) -> Vec<u8> {
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).expect("header");
+    header[name] = entry;
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&bytes[8 + header_len..]);
+    out
+}
+
+/// Set one `__metadata__` entry of a built artifact to an arbitrary JSON
+/// value (for non-string metadata, which S1 rejects).
+fn with_metadata_value(bytes: &[u8], key: &str, value: Value) -> Vec<u8> {
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).expect("header");
+    header["__metadata__"][key] = value;
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&bytes[8 + header_len..]);
+    out
+}
+
+/// Assert the full #23 diagnostic contract on a passthrough error whose
+/// untrusted input was `true_len` bytes: bounded, one line, and stamped with
+/// the TRUE input length (which may include a prefix such as `ia.`).
+fn assert_checkpoint_diagnostic_bounded(error: &OptimizerStateError, true_len: usize) {
+    assert!(
+        matches!(error, OptimizerStateError::Checkpoint(_)),
+        "the finding is about the passthrough; got {error:?}"
+    );
+    assert_bounded(error);
+    let message = error.to_string();
+    assert!(
+        !message.contains(['\n', '\r']),
+        "a diagnostic is one line — control characters are escaped: {}",
+        message.chars().take(160).collect::<String>()
+    );
+    assert!(
+        message.contains(&format!("({true_len} bytes)")),
+        "the true input length ({true_len}) is stamped: {}",
+        message.chars().take(160).collect::<String>()
+    );
+}
+
+#[test]
+fn issue23_unknown_ia_metadata_key_is_bounded_through_the_passthrough() {
+    // The issue's headline vector: `UnknownIaMetadata { key }` built with
+    // `key.clone()` from a ~100 KB `ia.*` metadata key.
+    let spec = spec(2, &[3], "relu");
+    let huge_key = format!("ia.{}", "k".repeat(100_000));
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(&huge_key, "v")
+            .build(),
+        "i23-unknown-key",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::UnknownIaMetadata { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_key.len());
+}
+
+#[test]
+fn issue23_invalid_dtype_tensor_name_is_bounded_through_the_passthrough() {
+    // S1 `InvalidDtype { tensor, dtype }` quoted the tensor name verbatim.
+    // `InvalidDtype` fires only inside S1's parse, for an UNRECOGNIZED dtype
+    // string — a recognized non-F32 dtype on an unknown name is routed to the
+    // convention's own (already bounded) `UnexpectedTensor`. So both the
+    // name and the dtype are written straight into the header.
+    let spec = spec(2, &[3], "relu");
+    let huge_name = "t".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            &huge_name,
+            json!({ "dtype": "NOT_A_DTYPE", "shape": [1], "data_offsets": [0, 0] }),
+        ),
+        "i23-invalid-dtype-name",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidDtype { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_name.len());
+}
+
+#[test]
+fn issue23_invalid_dtype_value_is_bounded_through_the_passthrough() {
+    // The `dtype` field is untrusted text of its own (a hand-written header
+    // can put any string there); it is escaped and bounded independently of
+    // the tensor name.
+    let spec = spec(2, &[3], "relu");
+    let huge_dtype = "D".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            "head.bias.adamw.m",
+            json!({ "dtype": huge_dtype, "shape": [1], "data_offsets": [0, 4] }),
+        ),
+        "i23-invalid-dtype-value",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidDtype { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_dtype.len());
+}
+
+#[test]
+fn issue23_tensor_info_reason_is_bounded_through_the_passthrough() {
+    // S1 `InvalidTensorInfo { tensor, reason }`: the `reason` quotes an
+    // untrusted field key (`unknown field '{key}'`).
+    let spec = spec(2, &[3], "relu");
+    let huge_field = "f".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            "head.bias.adamw.m",
+            json!({ "dtype": "F32", "shape": [1], "data_offsets": [0, 4], &huge_field: 0 }),
+        ),
+        "i23-tensor-info",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidTensorInfo { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_field.len());
+}
+
+#[test]
+fn issue23_metadata_reason_is_bounded_through_the_passthrough() {
+    // S1 `InvalidMetadata { reason }`: `__metadata__[{k}] must be a string`
+    // quotes the metadata key.
+    let spec = spec(2, &[3], "relu");
+    let huge_key = "m".repeat(100_000);
+    let error = expect_error(
+        &with_metadata_value(
+            &StateBuilder::new(spec.clone()).build(),
+            &huge_key,
+            json!(7),
+        ),
+        "i23-metadata-reason",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidMetadata { .. })
+    ));
+    assert_checkpoint_diagnostic_bounded(&error, huge_key.len());
+}
+
+#[test]
+fn issue23_overlapping_tensor_names_are_bounded_through_the_passthrough() {
+    // S1 `OverlappingTensors { first, second }` quotes BOTH names verbatim.
+    // A second tensor claiming a span that overlaps an existing one makes S1
+    // reject during parse — before any convention code — with the unknown
+    // (huge) name in `second`.
+    //
+    // PR #25 round 1 (P2): the first version only exercised `second` — a
+    // reverted `first` bound survived. ASYMMETRIC fixture: two DIFFERENT
+    // long names (`f…` at [0,4), `s…` at [2,6)) in a header that holds
+    // nothing else, so each field carries its own witness, and BOTH fields
+    // are asserted to be bounded and to carry their own true length.
+    let spec = spec(2, &[3], "relu");
+    let first = "f".repeat(100_000);
+    let second = "s".repeat(100_000);
+    // A header with exactly these two entries: first at [0,4), second at [2,6).
+    let header = json!({
+        &first: { "dtype": "F32", "shape": [1], "data_offsets": [0, 4] },
+        &second: { "dtype": "F32", "shape": [1], "data_offsets": [2, 6] },
+        "__metadata__": {},
+    });
+    let header_bytes = serde_json::to_vec(&header).expect("serialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&[0u8; 8]);
+    let error = expect_error(&out, "i23-overlap", &permissive_policy(), &spec);
+    let (f, s) = match error {
+        OptimizerStateError::Checkpoint(KatakuriError::OverlappingTensors {
+            first,
+            second,
+            ..
+        }) => (first, second),
+        other => panic!("expected OverlappingTensors, got {other:?}"),
+    };
+    for (label, field, len) in [("first", &f, first.len()), ("second", &s, second.len())] {
+        assert!(
+            field.len() <= MAX_DIAGNOSTIC_BYTES,
+            "{label} is {} bytes",
+            field.len()
+        );
+        assert!(
+            field.contains(&format!("({len} bytes)")),
+            "{label} stamps its own true length: {field:?}"
+        );
+        assert!(
+            field.starts_with(label.chars().next().unwrap()),
+            "{label} is the right name: {field:?}"
+        );
+    }
+}
+
+#[test]
+fn issue23_header_parse_detail_is_bounded_through_the_passthrough() {
+    // S1 `HeaderParse { detail }` carries serde_json's error text. On the
+    // `Value` parse path that text echoes the input only through serde's
+    // private keys, as one bounded scalar literal or a category — 114 bytes
+    // at the very most: a 20-digit integer, and position digits summing to
+    // at most 16 (serde_json counts the line and the column in input bytes;
+    // the longest sample before that bound was built was 105) — so this
+    // control is GREEN on the baseline and is a GUARD, not a RED test. It is
+    // a guard on the FINAL SIZE, not a detector of the parse target: the
+    // typed-target path (`deny_unknown_fields`) DOES echo input (a 100,054
+    // byte error for a 100 KB key); the producer bounds its `detail` to 256
+    // bytes, so the whole `Display` is 282, a 26-byte prefix included — and
+    // this test stays green on a typed struct too. It checks two things —
+    // that the passthrough carries a `HeaderParse` error, and that its
+    // final rendering is within the cap — and cannot see the parse target.
+    // With that bound bypassed as well, the same error is a 100,080-byte
+    // `Display`, and the size check is what turns red; a different variant
+    // carrying the same bounded detail (`__metadata__ invalid: …`, 58 bytes
+    // where the control's is 62) turns it red on the variant check. (PR #25
+    // round 9, P2: this said a move to a typed struct is what would turn it
+    // red; round 10, P2: that it sees "the final size and nothing else".)
+    let spec = spec(2, &[3], "relu");
+    let garbage = "g".repeat(100_000);
+    let header_bytes = format!("{{\"{garbage}\"}}").into_bytes();
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    let error = expect_error(&out, "i23-header-parse", &permissive_policy(), &spec);
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::HeaderParse { .. })
+    ));
+    assert_bounded(&error);
+}
+
+// ── Round 1 review (PR #25): the exhaustive-index controls ─────────
+//
+// Round 1 found five producer classes the first pass missed. Each control
+// below was RED at 05d33ce (the r1 HEAD) and is named for its class. The
+// r1 evidence directory (/tmp/katakuri-pr25-r1.*/witness) holds the probes
+// these are ported from.
+
+#[test]
+fn r1_non_object_metadata_value_is_not_serialized_into_the_reason() {
+    // `__metadata__ must be an object, got {entry}` printed the WHOLE Value.
+    let spec = spec(2, &[3], "relu");
+    let huge = "x".repeat(100_000);
+    // `__metadata__` itself is replaced by a huge STRING (the reviewer's r1
+    // probe shape) — `with_metadata_value` can only edit inside the object.
+    let error = expect_error(
+        &with_header_entry(
+            &StateBuilder::new(spec.clone()).build(),
+            "__metadata__",
+            json!(huge),
+        ),
+        "r1-meta-object",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidMetadata { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_non_object_tensor_entry_is_not_serialized_into_the_reason() {
+    let spec = spec(2, &[3], "relu");
+    let huge = "w".repeat(100_000);
+    let error = expect_error(
+        &with_header_entry(&StateBuilder::new(spec.clone()).build(), "w", json!(huge)),
+        "r1-entry-object",
+        &permissive_policy(),
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::InvalidTensorInfo { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_oversized_declared_model_hash_is_bounded_in_the_mismatch() {
+    let spec = spec(2, &[3], "relu");
+    let mut policy = strict_policy();
+    policy.verify_model_hash = true;
+    policy.verify_schema_hash = false;
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_MODEL_HASH, &"x".repeat(100_000))
+            .build(),
+        "r1-model-hash",
+        &policy,
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::ModelHashMismatch { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_oversized_declared_schema_hash_is_bounded_in_the_mismatch() {
+    let spec = spec(2, &[3], "relu");
+    let mut policy = strict_policy();
+    policy.verify_schema_hash = true;
+    policy.verify_model_hash = false;
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_SCHEMA_HASH, &"x".repeat(100_000))
+            .build(),
+        "r1-schema-hash",
+        &policy,
+        &spec,
+    );
+    assert!(matches!(
+        error,
+        OptimizerStateError::Checkpoint(KatakuriError::SchemaHashMismatch { .. })
+    ));
+    assert_bounded(&error);
+}
+
+#[test]
+fn r1_valid_digests_and_absent_render_unchanged_in_a_mismatch() {
+    // The bound must not alter the legitimate shapes: a real 64-hex digest
+    // and "<absent>" pass through the declared side verbatim.
+    let spec = spec(2, &[3], "relu");
+    let mut policy = strict_policy();
+    policy.verify_model_hash = true;
+    policy.verify_schema_hash = false;
+    let good = "a".repeat(64);
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_MODEL_HASH, &good)
+            .build(),
+        "r1-good-hash",
+        &policy,
+        &spec,
+    );
+    let msg = error.to_string();
+    assert!(msg.contains(&format!("declared {good},")), "{msg}");
+    let absent = expect_error(
+        &StateBuilder::new(spec.clone())
+            .remove_meta(META_MODEL_HASH)
+            .build(),
+        "r1-absent-hash",
+        &policy,
+        &spec,
+    );
+    assert!(
+        absent.to_string().contains("declared <absent>,"),
+        "{absent}"
+    );
+}
+
+#[test]
+fn r1_oversized_caller_path_is_bounded_in_io_and_policy_errors() {
+    // The path is the CALLER's, not the file's — still untrusted text as far
+    // as the diagnostic is concerned. No filesystem takes a 100 KB path
+    // (Linux caps the whole path at PATH_MAX, 4096, and each component at
+    // NAME_MAX, 255), so this one is refused by the OS before the crate
+    // reads a byte — which is the `CheckpointIo` case. (Round 10, P2: this
+    // said a 100 KB path is legal, with PATH_MAX for a per-component limit.)
+    let spec = spec(2, &[3], "relu");
+    let dir = temp_dir("r1-path");
+    let path = dir.join("p".repeat(100_000));
+    // A path the OS refuses → CheckpointIo (the open fails) under either policy.
+    let io = load_optimizer_state(&path, &permissive_policy(), &spec)
+        .expect_err("nonexistent path must fail");
+    assert!(matches!(
+        io,
+        OptimizerStateError::Checkpoint(KatakuriError::CheckpointIo { .. })
+    ));
+    assert_bounded(&io);
+    // A directory with regular_file_only → CheckpointNotRegularFile, on a
+    // path longer than the cap, so that variant's rendering is checked on
+    // an oversized path too.
+    //
+    // Which producer that reaches: the PRE-OPEN `ensure_regular_file`
+    // (`symlink_metadata` sees a directory) — and no other. The post-open
+    // re-check (the TOCTOU branch in `src/checkpoint.rs`) is a separate site
+    // that is reached only by winning a race; this test does not reach it
+    // and does not assert it — reverting the bound there leaves every test
+    // green. (PR #25 round 9, P2: this said the oversized directory covered
+    // that producer.)
+    //
+    // The path is sized against the budget this run actually has. Each
+    // COMPONENT is capped by the OS (NAME_MAX = 255 on Linux), so a long
+    // directory path is built from short ones (`./././…`, two bytes each);
+    // the TOTAL is capped too (PATH_MAX = 4096), and the temporary
+    // directory itself uses part of it — a temporary root of 1,836 bytes is
+    // legal on Linux, and already over the cap. So the path is the SMALLEST
+    // one over the cap
+    // that still names this directory: no such component at all when the
+    // directory is over it already, else just enough of them. If even that
+    // is refused, the directory case cannot be built there; it is skipped,
+    // and says so. (PR #25 round 10, P2: a fixed 1,200 components assumed a
+    // short temporary root. Round 11, P2: "just enough" was one component
+    // more than needed, and on a 4,052-byte TMPDIR — whose own directory,
+    // 4,094 bytes, was usable — it skipped.)
+    let policy = strict_policy();
+    let mut long_dir = dir.clone();
+    let components = 1025usize.saturating_sub(dir.as_os_str().len()).div_ceil(2);
+    for _ in 0..components {
+        long_dir = long_dir.join(".");
+    }
+    assert!(
+        long_dir.as_os_str().len() > 1024,
+        "path must exceed the cap"
+    );
+    let resolved = std::fs::symlink_metadata(&long_dir);
+    #[cfg(unix)]
+    if let Err(refused) = &resolved {
+        // Refused for its LENGTH, and for nothing else: the directory
+        // resolves and is SEARCHABLE — a short child of it that does not
+        // exist is reported missing, not denied — and the refusal is the
+        // OS's own "file name too long" code. Anything else fails this
+        // test. (PR #25 round 12, P2: the two refusals were only compared
+        // with each other, and a directory the process cannot search —
+        // created with mode 0666 under `umask 0111` — made both fail alike,
+        // with `EACCES`.) Neither check needs `io::ErrorKind::InvalidFilename`,
+        // which is newer than this crate's MSRV (round 11, P2); `libc` is a
+        // dependency of the `digest` feature on Unix.
+        assert!(
+            std::fs::symlink_metadata(&dir).is_ok(),
+            "the directory exists; only the length of a longer spelling of it can be refused"
+        );
+        let child = std::fs::symlink_metadata(dir.join("n")).expect_err("no such entry");
+        assert_eq!(
+            child.kind(),
+            std::io::ErrorKind::NotFound,
+            "the directory must be searchable, or its long spelling is refused for another reason: {child}"
+        );
+        assert_eq!(
+            refused.raw_os_error(),
+            Some(libc::ENAMETOOLONG),
+            "refused as too long, not for another reason: {refused}"
+        );
+        eprintln!(
+            "skipping the oversized-directory case: this platform's path limit \
+             leaves no room above the cap ({refused})"
+        );
+        return;
+    }
+    // Off Unix no code is named here, so a refusal is not classified: it
+    // fails the test rather than skipping the case.
+    #[cfg(not(unix))]
+    resolved
+        .expect("the oversized-directory case needs a Unix path limit; this spelling must resolve");
+    let nrf_src = long_dir.clone();
+    let nrf = load_optimizer_state(&nrf_src, &policy, &spec).expect_err("long dir must fail");
+    assert!(matches!(
+        nrf,
+        OptimizerStateError::Checkpoint(KatakuriError::CheckpointNotRegularFile { .. })
+    ));
+    assert_bounded(&nrf);
+    // The post-open re-check is reached when the pre-open check PASSES and
+    // the opened descriptor is not a file — only by winning that race. It is
+    // asserted nowhere: not here (see above), and not by
+    // `symlinks_reject_under_the_regular_file_policy` in `tests/checkpoint.rs`
+    // (that is the pre-open check again, on a short path). What IS asserted
+    // is the helper both sites share, `path_excerpt` (`path_excerpt_*`), and
+    // the pre-open site on an oversized path, above.
+}
+
+/// PR #25 round 4, P1: a path made of stray continuation bytes (invalid
+/// UTF-8, not a character) through BOTH loaders — the optimizer passthrough
+/// and `load_validated`. Unix-only: it builds a path from raw bytes.
+#[cfg(unix)]
+#[test]
+fn r4_stray_continuation_path_is_bounded_through_both_loaders() {
+    use std::os::unix::ffi::OsStrExt;
+    let spec = spec(2, &[3], "relu");
+    for byte in [0x80u8, 0xbf] {
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(&vec![byte; 100_000]));
+        let io = load_optimizer_state(&path, &strict_policy(), &spec)
+            .expect_err("nonexistent path must fail");
+        assert!(
+            matches!(
+                io,
+                OptimizerStateError::Checkpoint(KatakuriError::CheckpointIo { .. })
+            ),
+            "0x{byte:02x}: {io:.200}"
+        );
+        assert_bounded(&io);
+        let direct = katakuri::checkpoint::load_validated(&path, &strict_policy())
+            .expect_err("nonexistent path must fail");
+        assert!(
+            matches!(direct, KatakuriError::CheckpointIo { .. }),
+            "0x{byte:02x}"
+        );
+        let message = direct.to_string();
+        assert!(
+            message.len() <= MAX_DIAGNOSTIC_BYTES,
+            "0x{byte:02x}: {} bytes",
+            message.len()
+        );
+    }
+}
+
+/// PR #25 round 5, P2: a stray continuation byte AFTER a complete character.
+/// The nominal cut is the stray byte; three backward steps landed inside the
+/// valid character and split it. The reviewer's exact bytes — 😸, `0x80`,
+/// then 63 `x` — through both loaders.
+#[cfg(unix)]
+#[test]
+fn r5_stray_continuation_after_a_valid_character_through_both_loaders() {
+    use std::os::unix::ffi::OsStrExt;
+    let spec = spec(2, &[3], "relu");
+    let mut raw = vec![0xF0, 0x9F, 0x98, 0xB8, 0x80];
+    raw.extend(std::iter::repeat_n(b'x', 63));
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+    let texts = [
+        load_optimizer_state(&path, &strict_policy(), &spec)
+            .expect_err("nonexistent path must fail")
+            .to_string(),
+        katakuri::checkpoint::load_validated(&path, &strict_policy())
+            .expect_err("nonexistent path must fail")
+            .to_string(),
+    ];
+    // The stray byte alone is the kept head; the 😸 lies before the cut.
+    let kept = format!("…\u{FFFD}{}", "x".repeat(63));
+    for text in texts {
+        assert!(text.contains(&format!("{kept} (68 bytes)")), "{text:.200}");
+        assert!(
+            !text.contains("\u{FFFD}\u{FFFD}"),
+            "the valid character was split: {text:.200}"
+        );
+        assert!(text.len() <= MAX_DIAGNOSTIC_BYTES, "{}", text.len());
+    }
+}
+
+// ── Round 2 review (PR #25): public helper rendered-byte budget ─────
+
+#[test]
+fn r2_name_list_excerpt_is_bounded_in_rendered_bytes() {
+    // Budget = 1024 − 48 (widest remainder clause) = 976 B. Each entry is a
+    // bounded excerpt + 2 B per `, ` join.
+    //
+    // Four DISTINCT 64-byte control-char names (a 2-digit marker at offset
+    // 60) each render as 60×`\u{1f}` + 2 digits + 2×`\u{1f}` = 374 chars:
+    //   374 + (2 + 374) = 750 ≤ 976, a third needs 376 more → 1126 > 976.
+    // Exactly two render; the remainder is exactly 2. The expected string is
+    // built by escaping the names here, not by calling the code under test.
+    let name = |i: usize| format!("{}{i:02}{}", "\u{1f}".repeat(60), "\u{1f}".repeat(2));
+    let escaped = |s: &str| s.chars().flat_map(char::escape_debug).collect::<String>();
+    let (n0, n1, n2, n3) = (name(0), name(1), name(2), name(3));
+    assert_eq!(
+        name_list_excerpt(&[&n0, &n1, &n2, &n3]),
+        format!("{}, {}, ... and 2 more", escaped(&n0), escaped(&n1))
+    );
+
+    // Short names: the ENTRY cap binds first — 4 shown, the rest counted.
+    let short: Vec<String> = (0..10).map(|i| format!("n{i}")).collect();
+    let refs: Vec<&str> = short.iter().map(String::as_str).collect();
+    assert_eq!(name_list_excerpt(&refs), "n0, n1, n2, n3, ... and 6 more");
+
+    // A list that fits is unchanged — no remainder clause (the common case).
+    assert_eq!(name_list_excerpt(&["a", "b"]), "a, b");
+    assert_eq!(name_list_excerpt(&["a"]), "a");
+}
+
+// ── Round 2 review (PR #25): P3 — the stamped length is the ORIGINAL's ────
+
+#[test]
+fn r2_malformed_spec_stamp_reports_the_original_input_length_not_an_intermediate() {
+    // model.rs bounds the offending value into MlpSpecParse.detail with its
+    // true length; re-bounding that detail in optimizer.rs stamped the
+    // INTERMEDIATE length (165) instead of the original (100000).
+    let spec = spec(2, &[3], "relu");
+    let mut bad = spec_json(2, &[3], "relu");
+    bad["model_type"] = json!("x".repeat(100_000));
+    let error = expect_error(
+        &StateBuilder::new(spec.clone())
+            .set_meta(META_SPEC, &bad.to_string())
+            .build(),
+        "r2-double-bound",
+        &permissive_policy(),
+        &spec,
+    );
+    let detail = match &error {
+        OptimizerStateError::MalformedSpecMetadata { detail } => detail.clone(),
+        other => panic!("expected MalformedSpecMetadata, got {other:?}"),
+    };
+    assert!(
+        detail.contains("(100000 bytes)"),
+        "ORIGINAL length: {detail}"
+    );
+    assert!(
+        !detail.contains("(165 bytes)"),
+        "no intermediate stamp: {detail}"
+    );
+}
+
+// ── Rounds 2 + 4: every untrusted channel, through BOTH loaders ──────────
+//
+// For each channel a checkpoint file controls, start from an artifact that is
+// VALID FOR THAT LOADER, corrupt exactly one channel with a 100 KB payload,
+// and assert (a) the variant that must fire and (b) the COMPLETE Display is
+// within the cap and on one line. (PR #25 round 4, P2: the first version fed
+// checkpoint-shaped fixtures to both loaders, so most optimizer calls failed
+// for an unrelated missing `optimizer_state_version`, its "unknown key" did
+// not start with `ia.`, and it asserted no variant.)
+
+/// Re-encode a safetensors file after editing its header in place.
+fn rewrite_header(bytes: &[u8], edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Vec<u8> {
+    let n = header_len(bytes);
+    let mut header: serde_json::Map<String, Value> =
+        serde_json::from_slice(&bytes[8..8 + n]).expect("header");
+    edit(&mut header);
+    let h = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (h.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&h);
+    out.extend_from_slice(&bytes[8 + n..]);
+    out
+}
+
+fn header_len(bytes: &[u8]) -> usize {
+    u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize
+}
+
+fn payload() -> String {
+    "u".repeat(100_000)
+}
+
+fn first_tensor_key(header: &serde_json::Map<String, Value>) -> String {
+    header
+        .keys()
+        .find(|k| k.as_str() != "__metadata__")
+        .expect("a tensor entry")
+        .clone()
+}
+
+fn set_meta(bytes: &[u8], key: &str, value: Value) -> Vec<u8> {
+    rewrite_header(bytes, |h| {
+        h.get_mut("__metadata__")
+            .expect("metadata")
+            .as_object_mut()
+            .expect("string map")
+            .insert(key.to_string(), value);
+    })
+}
+
+fn not_json(bytes: &[u8]) -> Vec<u8> {
+    let mut out = (100_000u64).to_le_bytes().to_vec();
+    out.extend_from_slice(payload().as_bytes());
+    out.extend_from_slice(&bytes[8 + header_len(bytes)..]);
+    out
+}
+fn entry_not_object(bytes: &[u8]) -> Vec<u8> {
+    rewrite_header(bytes, |h| {
+        let k = first_tensor_key(h);
+        h.insert(k, Value::String(payload()));
+    })
+}
+fn tensor_renamed(bytes: &[u8]) -> Vec<u8> {
+    rewrite_header(bytes, |h| {
+        let k = first_tensor_key(h);
+        let entry = h.remove(&k).expect("entry");
+        h.insert(payload(), entry);
+    })
+}
+fn extra_tensor(bytes: &[u8]) -> Vec<u8> {
+    let end = bytes.len() - 8 - header_len(bytes);
+    let mut out = rewrite_header(bytes, |h| {
+        h.insert(
+            payload(),
+            json!({ "dtype": "F32", "shape": [1], "data_offsets": [end, end + 4] }),
+        );
+    });
+    out.extend_from_slice(&0.0_f32.to_le_bytes());
+    out
+}
+
+type Edits = fn(&[u8]) -> Vec<u8>;
+type Ck = Option<fn(&KatakuriError) -> bool>;
+type St = fn(&OptimizerStateError) -> bool;
+
+/// The optimizer loader wraps every S5 failure in `Checkpoint(_)`.
+fn passthrough(e: &OptimizerStateError, f: fn(&KatakuriError) -> bool) -> bool {
+    matches!(e, OptimizerStateError::Checkpoint(k) if f(k))
+}
+const HEADER_PARSE: fn(&KatakuriError) -> bool = |e| matches!(e, KatakuriError::HeaderParse { .. });
+const TENSOR_INFO: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::InvalidTensorInfo { .. });
+const LAYOUT: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::WeightLayoutMismatch { .. });
+const UNKNOWN_IA: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::UnknownIaMetadata { .. });
+const BAD_METADATA: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::InvalidMetadata { .. });
+const SPEC_PARSE: fn(&KatakuriError) -> bool = |e| matches!(e, KatakuriError::MlpSpecParse { .. });
+const SCHEMA_HASH: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::SchemaHashMismatch { .. });
+const MODEL_HASH: fn(&KatakuriError) -> bool =
+    |e| matches!(e, KatakuriError::ModelHashMismatch { .. });
+
+fn assert_one_line_within_cap(text: &str, label: &str) {
+    assert!(
+        text.len() <= MAX_DIAGNOSTIC_BYTES,
+        "{label}: {} bytes:\n{}",
+        text.len(),
+        text.chars().take(400).collect::<String>()
+    );
+    assert!(
+        !text.contains(['\n', '\r']),
+        "{label}: spans lines:\n{}",
+        text.chars().take(400).collect::<String>()
+    );
+}
+
+#[test]
+fn r4_every_untrusted_channel_fires_its_variant_and_is_bounded_through_both_loaders() {
+    let spec = spec(2, &[3], "relu");
+    let policy = strict_policy();
+    // Baselines that are VALID for their loader — asserted, so a table built
+    // on a bad baseline cannot pass vacuously.
+    let ck: &[u8] = include_bytes!("fixtures/tiny-mlp.safetensors");
+    let st = StateBuilder::new(spec.clone()).build();
+    let ck_ok = katakuri::checkpoint::load_validated(&write_temp("r4-base-ck", ck), &policy)
+        .expect("checkpoint baseline validates");
+    drop(ck_ok);
+    load(&st, "r4-base-st", &policy, &spec).expect("optimizer baseline validates");
+
+    // (label, edit, expected from `load_validated` — None = accepted —,
+    //  expected from the optimizer loader)
+    let rows: Vec<(&str, Edits, Ck, St)> = vec![
+        ("header is not JSON", not_json, Some(HEADER_PARSE), |e| {
+            passthrough(e, HEADER_PARSE)
+        }),
+        (
+            "tensor entry is a 100 KB string",
+            entry_not_object,
+            Some(TENSOR_INFO),
+            |e| passthrough(e, TENSOR_INFO),
+        ),
+        (
+            "tensor renamed to the payload",
+            tensor_renamed,
+            Some(LAYOUT),
+            |e| matches!(e, OptimizerStateError::MissingMoment { .. }),
+        ),
+        (
+            "extra tensor named with the payload",
+            extra_tensor,
+            Some(LAYOUT),
+            |e| matches!(e, OptimizerStateError::UnexpectedTensor { .. }),
+        ),
+        (
+            "unknown `ia.*` metadata key",
+            |b| set_meta(b, &format!("ia.{}", payload()), json!("x")),
+            Some(UNKNOWN_IA),
+            |e| passthrough(e, UNKNOWN_IA),
+        ),
+        (
+            "metadata value is not a string, under a 100 KB key",
+            |b| set_meta(b, &payload(), json!(1)),
+            Some(BAD_METADATA),
+            |e| passthrough(e, BAD_METADATA),
+        ),
+        (
+            "`ia.spec` is the payload",
+            |b| set_meta(b, META_SPEC, json!(payload())),
+            Some(SPEC_PARSE),
+            |e| matches!(e, OptimizerStateError::MalformedSpecMetadata { .. }),
+        ),
+        (
+            "`ia.schema-hash` is the payload",
+            |b| set_meta(b, META_SCHEMA_HASH, json!(payload())),
+            Some(SCHEMA_HASH),
+            |e| passthrough(e, SCHEMA_HASH),
+        ),
+        (
+            "`ia.model-hash` is the payload",
+            |b| set_meta(b, META_MODEL_HASH, json!(payload())),
+            Some(MODEL_HASH),
+            |e| passthrough(e, MODEL_HASH),
+        ),
+        // The checkpoint loader tolerates these plain keys: nothing to bound.
+        (
+            "`step` is the payload",
+            |b| set_meta(b, META_STEP, json!(payload())),
+            None,
+            |e| matches!(e, OptimizerStateError::MalformedMetadata { key, .. } if key == META_STEP),
+        ),
+        (
+            "`optimizer` is the payload",
+            |b| set_meta(b, META_OPTIMIZER, json!(payload())),
+            None,
+            |e| matches!(e, OptimizerStateError::UnsupportedOptimizer { .. }),
+        ),
+        (
+            "`optimizer_state_version` is the payload",
+            |b| set_meta(b, META_OPTIMIZER_STATE_VERSION, json!(payload())),
+            None,
+            |e| matches!(e, OptimizerStateError::MalformedMetadata { key, .. } if key == META_OPTIMIZER_STATE_VERSION),
+        ),
+    ];
+    assert_eq!(rows.len(), 12, "the channel table is part of the claim");
+
+    let mut fired = 0usize;
+    for (label, edit, ck_expect, st_expect) in &rows {
+        // Consumer 1: the validated loader, on the checkpoint baseline.
+        let bytes = edit(ck);
+        let path = write_temp("r4-channel-ck", &bytes);
+        match (
+            katakuri::checkpoint::load_validated(&path, &policy),
+            ck_expect,
+        ) {
+            (Err(e), Some(want)) => {
+                assert!(want(&e), "{label}: load_validated returned {e:.300}");
+                assert_one_line_within_cap(&e.to_string(), label);
+                fired += 1;
+            }
+            (Ok(_), None) => {}
+            (Ok(ok), Some(_)) => {
+                panic!("{label}: load_validated accepted a corrupt artifact: {ok:?}")
+            }
+            (Err(e), None) => {
+                panic!("{label}: load_validated should tolerate this channel, got {e:.300}")
+            }
+        }
+
+        // Consumer 2: the optimizer loader, on the optimizer baseline.
+        let bytes = edit(&st);
+        let e = load(&bytes, "r4-channel-st", &policy, &spec)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: the optimizer loader accepted a corrupt artifact"));
+        assert!(st_expect(&e), "{label}: optimizer loader returned {e:.300}");
+        assert_one_line_within_cap(&e.to_string(), label);
+        fired += 1;
+    }
+    // 12 optimizer rows + the 9 checkpoint rows that must reject.
+    assert_eq!(fired, 21, "every row fired its own variant");
 }

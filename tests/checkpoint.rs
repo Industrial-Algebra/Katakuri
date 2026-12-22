@@ -15,7 +15,8 @@
 #![cfg(all(feature = "std", feature = "digest"))]
 
 use katakuri::checkpoint::{
-    META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, META_TRAINING_DATA, TrustPolicy, load_validated,
+    MAX_LAYOUT_PROBLEMS, META_MODEL_HASH, META_SCHEMA_HASH, META_SPEC, META_TRAINING_DATA,
+    TrustPolicy, load_validated,
 };
 use katakuri::digest::artifact_sha256;
 use katakuri::error::{KatakuriError, NonfiniteKind};
@@ -808,4 +809,449 @@ fn manifest_is_derivable_from_the_model_layer_alone() {
         manifest.entries.last().expect("non-empty").name,
         "head.bias"
     );
+}
+
+// ── Issue #23: S5-side diagnostics are bounded at the source ───────
+//
+// The optimizer passthrough (`OptimizerStateError::Checkpoint`) carries S5
+// and S1 errors verbatim, so the bound has to live at the producer. This
+// control drives `load_validated` directly with a ~100 KB unknown tensor
+// name — the one `validate_layout` path that quotes untrusted text — and
+// asserts the same contract the optimizer convention already enforces.
+
+/// No checkpoint diagnostic may exceed this many bytes, whatever the input.
+const MAX_CHECKPOINT_DIAGNOSTIC_BYTES: usize = 1024;
+
+#[test]
+fn issue23_layout_mismatch_quotes_only_a_bounded_name() {
+    let spec_ = spec(2, &[3], "relu");
+    let huge_name = "u".repeat(100_000);
+    // A complete, valid checkpoint plus one unknown tensor whose NAME is
+    // the adversarial input (its payload is irrelevant: the name alone is
+    // what the diagnostic quotes).
+    let bytes = CheckpointBuilder::new(spec_.clone()).build();
+    let header_len = u64::from_le_bytes(bytes[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + header_len]).expect("header");
+    // Append the unknown tensor AFTER the existing data section (a fresh,
+    // non-overlapping 4-byte span) so S1's parse accepts the file and the
+    // rejection comes from `validate_layout`, not from the overlap check.
+    let data_len = bytes.len() - 8 - header_len;
+    header[&huge_name] =
+        json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len, data_len + 4] });
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&bytes[8 + header_len..]);
+    out.extend_from_slice(&0.0_f32.to_le_bytes());
+
+    let error = match load(&out, "i23-layout-name", &strict_policy()) {
+        Ok(loaded) => panic!("expected rejection, got {loaded:?}"),
+        Err(error) => error,
+    };
+    let detail = match &error {
+        KatakuriError::WeightLayoutMismatch { detail } => detail.clone(),
+        other => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    };
+    assert!(
+        detail.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "detail is {} bytes (cap {MAX_CHECKPOINT_DIAGNOSTIC_BYTES}); first 120 chars: {:?}",
+        detail.len(),
+        detail.chars().take(120).collect::<String>()
+    );
+    assert!(
+        detail.contains("unexpected tensor ") && detail.contains("100000"),
+        "the unexpected name is an excerpt stamped with its true length: {}",
+        detail.chars().take(160).collect::<String>()
+    );
+}
+
+// ── Round 1 review (PR #25): aggregate budget + spec-detail controls ──
+
+#[test]
+fn r1_many_short_unexpected_names_are_budgeted_in_the_aggregate() {
+    // 100 individually-bounded names made a 2,523-byte, 100-line error:
+    // bounded per entry is not bounded in aggregate. The detail must stay
+    // under the cap, be one line (the join is escaped/indented), and say how
+    // many problems were omitted.
+    use katakuri::error::MAX_DIAGNOSTIC_EXCERPT_BYTES;
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let header_len = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&base[8..8 + header_len]).expect("header");
+    let data_len = base.len() - 8 - header_len;
+    let mut extra = Vec::new();
+    for i in 0..100 {
+        header[format!("x{i:03}")] =
+            json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len, data_len + 4] });
+    }
+    // All share one non-overlapping-with-base span; they overlap EACH OTHER,
+    // which S1 rejects first — so give each its own 4-byte slot instead.
+    for i in 0..100 {
+        header[format!("x{i:03}")] = json!({ "dtype": "F32", "shape": [1], "data_offsets": [data_len + 4 * i, data_len + 4 * i + 4] });
+        extra.extend_from_slice(&0.0_f32.to_le_bytes());
+    }
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&base[8 + header_len..]);
+    out.extend_from_slice(&extra);
+
+    let detail = match load(&out, "r1-many", &strict_policy()) {
+        Ok(loaded) => panic!("expected rejection, got {loaded:?}"),
+        Err(KatakuriError::WeightLayoutMismatch { detail }) => detail,
+        Err(other) => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    };
+    assert!(
+        detail.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "aggregate detail is {} bytes (cap {MAX_CHECKPOINT_DIAGNOSTIC_BYTES})",
+        detail.len()
+    );
+    assert!(
+        !detail.contains('\n'),
+        "one line: {:?}",
+        detail.chars().take(120).collect::<String>()
+    );
+    assert!(
+        detail.contains("omitted") || detail.contains("more"),
+        "omissions are counted: {detail}"
+    );
+    let _ = MAX_DIAGNOSTIC_EXCERPT_BYTES;
+}
+
+#[test]
+fn r1_oversized_ia_spec_model_type_is_bounded() {
+    let spec_ = spec(2, &[3], "relu");
+    let bad = spec_json(2, &[3], "relu");
+    let mut bad = bad.clone();
+    bad["model_type"] = json!("x".repeat(100_000));
+    let bytes = CheckpointBuilder::new(spec_.clone())
+        .set_meta(META_SPEC, &bad.to_string())
+        .build();
+    let error = match load(&bytes, "r1-spec-mt", &permissive_policy()) {
+        Ok(l) => panic!("expected rejection, got {l:?}"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, KatakuriError::MlpSpecParse { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes: {}",
+        error.to_string().len(),
+        error.to_string().chars().take(120).collect::<String>()
+    );
+}
+
+#[test]
+fn r1_oversized_ia_spec_activation_is_bounded() {
+    let spec_ = spec(2, &[3], "relu");
+    let mut bad = spec_json(2, &[3], "relu");
+    bad["hidden_activation"] = json!("a".repeat(100_000));
+    let bytes = CheckpointBuilder::new(spec_.clone())
+        .set_meta(META_SPEC, &bad.to_string())
+        .build();
+    let error = match load(&bytes, "r1-spec-act", &permissive_policy()) {
+        Ok(l) => panic!("expected rejection, got {l:?}"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(error, KatakuriError::MlpSpecParse { .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes: {}",
+        error.to_string().len(),
+        error.to_string().chars().take(120).collect::<String>()
+    );
+}
+
+#[test]
+fn r1_actual_shape_of_huge_rank_is_rank_stamped_through_load_validated() {
+    // head.bias is [1]; give the FILE's head.bias a rank-100000 shape that
+    // still spans 4 bytes (all 1s). 300078 B on the r1 base; must be bounded
+    // with the true rank stamped.
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let header_len = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&base[8..8 + header_len]).expect("header");
+    header["head.bias"]["shape"] = json!(vec![1usize; 100_000]);
+    let header_bytes = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (header_bytes.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&base[8 + header_len..]);
+    let detail = match load(&out, "r1-rank", &strict_policy()) {
+        Ok(l) => panic!("expected rejection, got {l:?}"),
+        Err(KatakuriError::WeightLayoutMismatch { detail }) => detail,
+        Err(other) => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    };
+    assert!(
+        detail.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes",
+        detail.len()
+    );
+    assert!(
+        detail.contains("100000 dims"),
+        "true rank stamped: {}",
+        detail.chars().take(160).collect::<String>()
+    );
+}
+
+// ── Round 2 review (PR #25): rendered-byte budget, path escaping ═───
+
+/// A checkpoint with `count` unexpected tensors named by `name(i)`, each a
+/// 4-byte F32 on its own span, loaded under the strict policy. Returns the
+/// `WeightLayoutMismatch` (the `detail` carries the remainder clause).
+fn layout_mismatch_with_extras(count: usize, name: impl Fn(usize) -> String) -> KatakuriError {
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_).build();
+    let header_len = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let mut header: Value = serde_json::from_slice(&base[8..8 + header_len]).expect("header");
+    let data_len = base.len() - 8 - header_len;
+    let mut extra = Vec::new();
+    for i in 0..count {
+        header[name(i)] = json!({
+            "dtype": "F32",
+            "shape": [1],
+            "data_offsets": [data_len + 4 * i, data_len + 4 * i + 4],
+        });
+        extra.extend_from_slice(&0.0_f32.to_le_bytes());
+    }
+    let hb = serde_json::to_vec(&header).expect("reserialize");
+    let mut out = (hb.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(&hb);
+    out.extend_from_slice(&base[8 + header_len..]);
+    out.extend_from_slice(&extra);
+    match load(&out, "r3-layout", &strict_policy()) {
+        Ok(ok) => panic!("expected rejection, got {ok:?}"),
+        Err(e @ KatakuriError::WeightLayoutMismatch { .. }) => e,
+        Err(other) => panic!("expected WeightLayoutMismatch, got {other:?}"),
+    }
+}
+
+/// Number of problems actually rendered into a layout `detail`.
+fn layout_rendered(detail: &str) -> usize {
+    detail.matches("unexpected tensor '").count()
+}
+
+/// The omitted count as written in the remainder clause, parsed independently
+/// of the producer: `; ... and N more (omitted from this diagnostic)`.
+fn layout_omitted(detail: &str) -> usize {
+    let tail = "; ... and ";
+    let at = detail.rfind(tail).expect("a remainder clause");
+    let digits: String = detail[at + tail.len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    assert!(
+        detail.ends_with(" more (omitted from this diagnostic)"),
+        "{digits}"
+    );
+    digits.parse().expect("an integer count")
+}
+
+/// The complete `Display` of a layout mismatch is within the cap and on one
+/// line, and its remainder is EXACT.
+fn assert_layout_detail(error: &KatakuriError, total: usize, rendered: usize, omitted: usize) {
+    let KatakuriError::WeightLayoutMismatch { detail } = error else {
+        panic!("not a layout mismatch: {error:?}")
+    };
+    let full = error.to_string(); // the complete Display, prefix included
+    assert!(
+        full.len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "full Display is {} bytes:\n{full}",
+        full.len()
+    );
+    assert_eq!(full.lines().count(), 1, "one line:\n{full}");
+    assert_eq!(
+        layout_rendered(detail),
+        rendered,
+        "rendered count (hand-derived) — tail: {}",
+        &detail[detail.len().saturating_sub(160)..]
+    );
+    assert_eq!(layout_omitted(detail), omitted, "remainder (hand-derived)");
+    assert_eq!(
+        layout_rendered(detail) + layout_omitted(detail),
+        total,
+        "rendered + omitted must equal the number of problems"
+    );
+}
+
+#[test]
+fn r2_layout_detail_is_bounded_in_rendered_bytes_not_entry_count() {
+    // Budget = 1024 − 24 (Display prefix) − 60 (remainder clause) = 940 B.
+    // Each entry is `unexpected tensor '<name>'` + 2 B per `; ` join.
+    //
+    // `unexpected tensor '` is 19 B; an entry is 19 + name + 1 for `'`.
+    //
+    // Escape-heavy: 62 control chars + 2 digits = a 64-byte name that renders
+    // as 62×`\u{1f}` + 2 digits = 374 chars, so an entry is 394 B:
+    //   394 + (2 + 394) = 790 ≤ 940, a third needs 396 more → 1186 > 940.
+    // Exactly 2 render, 98 are omitted.
+    let error = layout_mismatch_with_extras(100, |i| format!("{}{i:02}", "\u{1f}".repeat(62)));
+    assert_layout_detail(&error, 100, 2, 98);
+
+    // Plain ASCII: 62×x + 2 digits = a 64-byte name → an entry is 84 B:
+    //   84 + 9 × 86 = 858 ≤ 940, an eleventh needs 86 more → 944 > 940.
+    // Exactly 10 render, 90 are omitted. (The round-2 insertion-count budget
+    // of 16 would have rendered 16 and been 1,398 B.)
+    let error = layout_mismatch_with_extras(100, |i| format!("{}{i:02}", "x".repeat(62)));
+    assert_layout_detail(&error, 100, 10, 90);
+
+    // Tiny names: every entry fits, so the ENTRY cap binds first — 16
+    // rendered, 84 omitted. Pins that the count cap still exists.
+    let error = layout_mismatch_with_extras(100, |i| format!("t{i:02}"));
+    assert_layout_detail(&error, 100, MAX_LAYOUT_PROBLEMS, 100 - MAX_LAYOUT_PROBLEMS);
+
+    // Mixed sizes (order-dependent): the bound and the invariant hold even
+    // where the exact split is not hand-derivable.
+    let error = layout_mismatch_with_extras(100, |i| {
+        if i % 2 == 0 {
+            format!("{}{i:02}", "x".repeat(62))
+        } else {
+            format!("{}{i:02}", "\u{1f}".repeat(62))
+        }
+    });
+    let KatakuriError::WeightLayoutMismatch { detail } = &error else {
+        unreachable!()
+    };
+    let r = layout_rendered(detail);
+    let o = layout_omitted(detail);
+    assert_eq!(r + o, 100, "rendered + omitted == total");
+    assert!((3..=10).contains(&r), "a plausible split: rendered {r}");
+    assert!(
+        error.to_string().len() <= MAX_CHECKPOINT_DIAGNOSTIC_BYTES,
+        "{} bytes",
+        error.to_string().len()
+    );
+}
+
+/// PR #25 round 4, P2: replacing `expected != actual` with
+/// `!expected.starts_with(&actual)` survived every test — a declared digest
+/// of the CORRECT hash plus a suffix was accepted. The comparison is of the
+/// whole string; pin it for both hashes, with the payload on either side.
+/// Round 5, P3: `trim()` and `eq_ignore_ascii_case` mutants survived too —
+/// surrounding whitespace and the same digest in another case are added.
+#[test]
+fn r4_declared_hash_having_the_correct_digest_as_a_prefix_is_rejected() {
+    let spec_ = spec(2, &[3], "relu");
+    let base = CheckpointBuilder::new(spec_.clone()).build();
+    let n = u64::from_le_bytes(base[..8].try_into().expect("prefix")) as usize;
+    let header: Value = serde_json::from_slice(&base[8..8 + n]).expect("header");
+    let md = header["__metadata__"].as_object().expect("metadata");
+    let schema = md[META_SCHEMA_HASH]
+        .as_str()
+        .expect("schema hash")
+        .to_string();
+    let model = md[META_MODEL_HASH]
+        .as_str()
+        .expect("model hash")
+        .to_string();
+    assert_eq!(schema.len(), 64, "{schema}");
+    assert_eq!(model.len(), 64, "{model}");
+
+    // The rendering is the bounded excerpt of the declaration: its first 64
+    // bytes, escaped, then the true length when cut.
+    fn rendered(declared: &str) -> String {
+        katakuri::error::bounded_excerpt(declared)
+    }
+
+    for (key, good) in [(META_SCHEMA_HASH, &schema), (META_MODEL_HASH, &model)] {
+        // A case-insensitive comparison differs from an exact one only when
+        // the digest has a letter in it; one without has probability
+        // (10/16)^64 ≈ 9e-14.
+        let upper = good.to_ascii_uppercase();
+        assert_ne!(
+            upper, *good,
+            "this digest has no letter whose case could change"
+        );
+        let declarations = [
+            // round 4: the correct digest plus one character, on either side
+            format!("{good}x"),
+            format!("x{good}"),
+            // round 5, P3: surrounding whitespace, and the same length in
+            // another case — `trim()` and `eq_ignore_ascii_case` mutants
+            format!(" {good}"),
+            format!("{good} "),
+            format!("{good}\n"),
+            format!("\t{good}\r"),
+            upper,
+        ];
+        assert_eq!(declarations.len(), 7);
+        for declared in &declarations {
+            let bytes = CheckpointBuilder::new(spec_.clone())
+                .set_meta(key, declared)
+                .build();
+            let error = match load(&bytes, "r4-prefix-hash", &strict_policy()) {
+                Err(e) => e,
+                Ok(ok) => panic!(
+                    "{key}: ACCEPTED a declaration that is not exactly the digest: {declared:?} -> {ok:?}"
+                ),
+            };
+            let (expected, actual) = match &error {
+                KatakuriError::SchemaHashMismatch { expected, actual }
+                | KatakuriError::ModelHashMismatch { expected, actual } => (expected, actual),
+                other => panic!("{key}: {other:?}"),
+            };
+            // the FULL declaration is compared, byte for byte
+            assert_eq!(expected, &rendered(declared), "{key}: {declared:?}");
+            assert_eq!(actual, good, "{key}: `actual` is this crate's own digest");
+        }
+    }
+}
+
+/// PR #25 round 4: the `bounded_excerpt` / `shape_excerpt` sites whose input
+/// is derived from the SPEC (not from the file) are classed "equivalent" —
+/// unobservable. That holds only while every spec-derived name is at most 64
+/// bytes of plain ASCII without `'`, `"` or `\`, and every spec-derived shape
+/// has rank ≤ `MAX_DIAGNOSTIC_SHAPE_DIMS`. Pin that precondition: a change to
+/// the name grammar or to `MlpSpec`'s fields then fails here and re-opens the
+/// classification, instead of silently making those sites load-bearing.
+#[test]
+fn r4_spec_derived_names_and_shapes_cannot_need_bounding() {
+    use katakuri::error::{
+        MAX_DIAGNOSTIC_EXCERPT_BYTES, MAX_DIAGNOSTIC_SHAPE_DIMS, bounded_excerpt, shape_excerpt,
+    };
+    use katakuri::optimizer::{MomentKind, expected_optimizer_tensors, moment_name};
+
+    fn plain_and_bounded(text: &str) -> bool {
+        text.len() <= MAX_DIAGNOSTIC_EXCERPT_BYTES
+            && text.is_ascii()
+            && !text.contains(['\'', '"', '\\'])
+            && bounded_excerpt(text) == text
+    }
+
+    let wide = u32::MAX;
+    for layers in [0usize, 1, 8, 64, 1024] {
+        let spec = MlpSpec {
+            input_width: wide,
+            hidden: vec![MlpLayerSpec { width: wide }; layers],
+            head: MlpLayerSpec { width: wide },
+            hidden_activation: Activation::Relu,
+        };
+        let mut entries = spec.expected_tensors();
+        assert_eq!(entries.len(), 2 + 2 * layers);
+        entries.extend(expected_optimizer_tensors(&spec));
+        assert_eq!(
+            entries.len(),
+            3 * (2 + 2 * layers),
+            "the optimizer list is two moment entries per parameter, beside the parameters"
+        );
+        for (name, shape) in entries {
+            assert!(plain_and_bounded(&name), "{name}");
+            assert!(
+                shape.len() <= MAX_DIAGNOSTIC_SHAPE_DIMS,
+                "{name}: {shape:?}"
+            );
+            assert_eq!(shape_excerpt(&shape), format!("{shape:?}"), "{name}");
+        }
+        for moment in [MomentKind::First, MomentKind::Second] {
+            for (param, _) in spec.expected_tensors() {
+                assert!(plain_and_bounded(&moment_name(&param, moment)));
+            }
+        }
+    }
+    // The one constant-key site: its excerpt is the identity too.
+    assert!(plain_and_bounded(META_TRAINING_DATA));
 }
