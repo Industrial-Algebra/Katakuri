@@ -119,3 +119,10 @@ jobs:
       # The S3/S4 review loops verified 32-bit width correctness on this
       # target; keep it compiling.
       - run: cargo check --target wasm32-unknown-unknown --features hub
+      # Test targets must type-check here too: a Unix-only witness once broke
+      # this (PR #25 round 5) and no other job compiles tests for a non-host
+      # target. Every feature but one builds for this target, so check
+      # everything a test target can be gated on: std, digest, hub and verify.
+      # `hub-net` is the host-only exclusion — ureq -> rustls -> ring ->
+      # getrandom does not support wasm32-unknown-unknown.
+      - run: cargo check --tests --target wasm32-unknown-unknown --features hub,verify

@@ -6,8 +6,8 @@
 //! One sha256 implementation serves both surfaces: local artifact identity
 //! ([`artifact_sha256`], used by validated checkpoint loading for the
 //! `ia.schema-hash` / `ia.model-hash` metadata convention) and the
-//! content-addressed hub cache ([`crate::hub`], whose digest sidecars use the
-//! same lowercase-hex format).
+//! content-addressed hub cache (the `hub` module, behind the `hub` feature,
+//! whose digest sidecars use the same lowercase-hex format).
 //!
 //! This module is behind the `digest` feature, and the `hub` feature depends
 //! on it: local digests must not require the hub, but the hub must not carry a
@@ -48,8 +48,8 @@ pub fn artifact_sha256(bytes: &[u8]) -> String {
 
 /// Lowercase hex sha256 of `bytes` (S4 hub name, kept for API compatibility).
 ///
-/// Identical to [`artifact_sha256`]; [`crate::hub`] re-exports both so the
-/// S4 surface is unchanged.
+/// Identical to [`artifact_sha256`]; the `hub` module (behind the `hub`
+/// feature) re-exports both so the S4 surface is unchanged.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     artifact_sha256(bytes)

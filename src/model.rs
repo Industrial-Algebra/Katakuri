@@ -18,7 +18,7 @@
 //! `model_type` gating, parse-time bounds, `expected_tensors()` as the
 //! compatibility oracle) — `BertSpec` is deliberately not generalized.
 
-use crate::error::KatakuriError;
+use crate::error::{KatakuriError, bounded_excerpt, parser_message};
 use crate::safetensors::Dtype;
 use serde_json::{Map, Value};
 
@@ -565,8 +565,13 @@ impl MlpSpec {
     /// out-of-subset field, or a value outside the bounds above; `detail`
     /// names the field and the problem.
     pub fn from_json(json: &str) -> Result<Self, KatakuriError> {
-        let value: Value = serde_json::from_str(json)
-            .map_err(|e| invalid_mlp(format!("spec is not valid JSON: {e}")))?;
+        let value: Value = serde_json::from_str(json).map_err(|e| {
+            invalid_mlp(format!(
+                "spec is not valid JSON: {}",
+                // Parser output, kept whole (see `parser_message`).
+                parser_message(&e.to_string())
+            ))
+        })?;
         let obj = value
             .as_object()
             .ok_or_else(|| invalid_mlp("spec root must be a JSON object".to_string()))?;
@@ -575,7 +580,8 @@ impl MlpSpec {
             Some("ia-mlp") => {}
             Some(other) => {
                 return Err(invalid_mlp(format!(
-                    "model_type '{other}' is not supported (only \"bert\" or \"ia-mlp\")"
+                    "model_type '{}' is not supported (only \"bert\" or \"ia-mlp\")",
+                    bounded_excerpt(other)
                 )));
             }
             None => {
@@ -642,8 +648,9 @@ impl MlpSpec {
             Some("gelu_tanh") => Activation::GeluTanh,
             Some(other) => {
                 return Err(invalid_mlp(format!(
-                    "hidden_activation '{other}' is outside the supported set \
-                     (relu, tanh, gelu_erf, gelu_tanh)"
+                    "hidden_activation '{}' is outside the supported set \
+                     (relu, tanh, gelu_erf, gelu_tanh)",
+                    bounded_excerpt(other)
                 )));
             }
             None => {
@@ -779,6 +786,7 @@ fn fmt_shape(shape: &[usize]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::MAX_DIAGNOSTIC_EXCERPT_BYTES;
     use crate::safetensors::SafeTensors;
     use crate::tokenizer::Tokenizer;
     use serde_json::json;
@@ -1502,6 +1510,28 @@ mod tests {
         assert_eq!(Activation::Tanh.as_str(), "tanh");
         assert_eq!(Activation::GeluErf.as_str(), "gelu_erf");
         assert_eq!(Activation::GeluTanh.as_str(), "gelu_tanh");
+    }
+
+    /// PR #25 round 3, P2: witness for the parse-error site in
+    /// [`MlpSpec::from_json`] — the S1 witness's sibling. The 81-byte serde
+    /// message must survive whole, position included.
+    #[test]
+    fn issue23_mlp_spec_parse_error_keeps_the_parser_message_whole() {
+        let input = "\"\u{1}\"";
+        let raw = serde_json::from_str::<Value>(input)
+            .expect_err("fixture must not parse")
+            .to_string();
+        assert!(
+            raw.len() > MAX_DIAGNOSTIC_EXCERPT_BYTES,
+            "fixture must exceed the 64-byte excerpt cap, got {} bytes: {raw:?}",
+            raw.len()
+        );
+        match MlpSpec::from_json(input) {
+            Err(KatakuriError::MlpSpecParse { detail }) => {
+                assert_eq!(detail, format!("spec is not valid JSON: {raw}"));
+            }
+            other => panic!("expected MlpSpecParse, got {other:?}"),
+        }
     }
 }
 
