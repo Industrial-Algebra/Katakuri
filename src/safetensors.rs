@@ -647,8 +647,11 @@ mod tests {
     // PR #25 round 2 (P2): reverting individual S1 name bounds survived the
     // whole digest suite — the loader-level controls assert the Display is
     // bounded, and a Display can be bounded by ANOTHER field. These assert
-    // each FIELD, so a reverted bound at one site fails exactly its own
-    // test. 100 KB adversarial text at every site.
+    // each FIELD, so a reverted bound at one site fails at least its own
+    // field test here — for most sites only that one; the ledger lists one
+    // site whose reversion fails three tests and another that fails two
+    // field tests (round 13, P2: this said "exactly its own"). 100 KB
+    // adversarial text at every site.
 
     /// A 100 KB name, bounded: 64 kept + "... (100000 bytes)".
     fn assert_bounded_field(field: &str, label: &str) {
@@ -803,10 +806,13 @@ mod tests {
     /// phrase, ``control character (\u0000-\u001F) found while parsing a
     /// string at line 1 column 2``, identical for all 32 control
     /// characters but LF (which moves the position to line 2, column 0);
-    /// and the only other echoes are the bounded private-key ones on
-    /// `parser_message` in `src/error.rs`. Size is therefore not what tells
-    /// the two paths apart — the `HeaderParse` variant is — and the test
-    /// below the optimizer entry point checks both.
+    /// and the only other echoes are the bounded private-key ones the
+    /// rustdoc on `MAX_DIAGNOSTIC_PARSER_MESSAGE_BYTES` in `src/error.rs`
+    /// enumerates. Size is not what tells a bounded parse from an unbounded
+    /// one, and neither is the variant: a typed target with the bound in
+    /// place also yields `HeaderParse`. What the test below the optimizer
+    /// entry point catches is a wrong error variant, and a final size over
+    /// the cap — not a change of parse target.
     #[test]
     fn issue23_header_parse_detail_keeps_the_parser_message_whole() {
         let header: &[u8] = &[0x22, 0x01, 0x22];
