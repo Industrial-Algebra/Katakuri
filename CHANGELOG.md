@@ -5,7 +5,7 @@ All notable changes to Katakuri are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] — Unreleased
+## [0.3.0] — 2026-12-21
 
 Additive minor bump: the frozen optimizer-state checkpoint convention
 (wishlist W4) and its validation half — the `katakuri::optimizer` surface
@@ -38,6 +38,28 @@ math (the non-goals stand).
 - `digest`: two intra-doc links to `hub` resolved only with the `hub`
   feature on. Strict rustdoc (`-D warnings`) is now clean under
   `std,digest` — the configuration downstream consumers build with.
+- Issue #23: untrusted text from a checkpoint file is bounded where it is
+  produced, in S1 and S5 themselves, so both `load_validated` and the
+  optimizer convention's transparent `OptimizerStateError::Checkpoint`
+  passthrough are covered (PR #25, review rounds 1–13; the closing round's
+  nine advisories in PR #27). A ~100 KB metadata key, tensor name or
+  `dtype` used to reach the diagnostic verbatim. The error variants are
+  unchanged; only the rendering of untrusted text is:
+  - metadata keys and values, tensor names, dtype strings, header field
+    names, declared digests and caller-supplied I/O error text render
+    through `bounded_excerpt` — at most `MAX_DIAGNOSTIC_EXCERPT_BYTES`
+    (64) input bytes, cut on a UTF-8 boundary, every character through
+    `char::escape_debug`, the true byte length stamped when truncated;
+  - shapes render through `shape_excerpt` — at most
+    `MAX_DIAGNOSTIC_SHAPE_DIMS` (8) dims, the true rank stamped when
+    truncated;
+  - parser messages are kept whole and verbatim with control characters
+    escaped (no sampled serde message reaches 256 bytes) — a last-resort
+    backstop;
+  - `WeightLayoutMismatch` and the optimizer name list are budgeted in
+    rendered bytes, not in entries.
+  `bounded_excerpt`, `shape_excerpt` and their two constants are public in
+  `katakuri::error` (feature-free) and re-exported by `katakuri::optimizer`.
 
 ### Internal
 

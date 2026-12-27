@@ -5,6 +5,15 @@
 > contracted; items move up only when a consumer needs them and a written
 > contract exists (the `docs/plans/` pattern).
 
+## Implemented — v0.3.0
+
+- **S6 · optimizer-state checkpoint convention (W4)** — the frozen v1
+  convention (`docs/optimizer-state-convention.md`) and its validation half:
+  `load_optimizer_state` composes the S5 `TrustPolicy` seam, each parameter's
+  moments must match its dtype and layout, completeness is all-or-nothing, and
+  rejections are typed (`OptimizerStateError`). Convention + validation only —
+  the non-goals below stand.
+
 ## Implemented — v0.2.0
 
 - **S1 · safetensors** — zero-copy parse + full validation (dtype, shape,

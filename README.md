@@ -21,13 +21,13 @@ Weight data lands in `zunesha::Buffer` when a device exists, and in host memory 
 
 ## Status
 
-`0.1.0` — slices S1–S4 complete: safetensors parse/validate, the WordPiece tokenizer, BERT model specs, and the hub. Adopted by Ijima for its embedding path, bit-for-bit on tokenization against the reference implementation's golden vectors. Ijima keeps the forward pass, as designed.
+`0.3.0` — slices S1–S6 complete: safetensors parse and validation, the WordPiece tokenizer, BERT model specs, the hub, MLP specs with validated checkpoint loading (S5), and the frozen optimizer-state checkpoint convention with its validator (S6). S1–S4 replaced candle and `hf-hub` in Ijima's embedding path, bit-for-bit on tokenization against the reference implementation's golden vectors; Ijima keeps the forward pass, as designed. S5 and S6 are the Amari learned-rewrite seams: checkpoint loading under an explicit trust policy, and `load_optimizer_state` on top of it.
 
 ## Quick start
 
 ```toml
 [dependencies]
-katakuri = "0.1"
+katakuri = "0.3"
 ```
 
 ```rust
@@ -52,7 +52,7 @@ Runnable examples: `cargo run --example inspect-safetensors -- tests/fixtures/ti
 |---|---|---|---|
 | `std` | ✅ | Standard-library support | — |
 | `verify` | | karpal-verify obligation bundles for the parse invariants | `karpal-verify`, `karpal-proof` |
-| `digest` | | Canonical content hashing (`sha256_hex`, `artifact_sha256`) and, with `std`, validated checkpoint loading (`load_validated` under an explicit `TrustPolicy`) | `sha2` (+ `libc` on Unix) |
+| `digest` | | Canonical content hashing (`sha256_hex`, `artifact_sha256`) and, with `std`, validated checkpoint loading (`load_validated` under an explicit `TrustPolicy`) and optimizer-state loading (`load_optimizer_state`) | `sha2` (+ `libc` on Unix) |
 | `hub` | | Model fetch + content-addressed cache (offline-first) | `digest` + `sha2` |
 | `hub-net` | | Blocking HTTPS transport on top of `hub` | `hub` + `ureq` (rustls) |
 
@@ -60,13 +60,13 @@ The hub adds nothing to the default dependency tree: `Fetch` is a dependency-fre
 
 ## What it is — and is not
 
-**IS** — safetensors parse + full validation (dtype/shape/offset/overlap), upload to `zunesha::Buffer`; BERT-class WordPiece tokenization with golden parity; typed `config.json` specs and weight-layout validation; model fetch with a digest-verified content-addressed cache.
+**IS** — safetensors parse + full validation (dtype/shape/offset/overlap), upload to `zunesha::Buffer`; BERT-class WordPiece tokenization with golden parity; typed `config.json` specs and weight-layout validation; model fetch with a digest-verified content-addressed cache; MLP specs, validated checkpoint loading, and the frozen optimizer-state checkpoint convention with its validator.
 
-**IS NOT** — forward passes, autodiff, optimizers, kernels/shaders, training, numeric weight inspection, metadata/model listing APIs, or async.
+**IS NOT** — forward passes, autodiff, optimizer *math* (Katakuri defines and validates the state convention only), kernels/shaders, training, numeric weight inspection, metadata/model listing APIs, or async.
 
 ## Documentation
 
-Book: mdBook sources in [`book/`](book/) (hosting planned; not yet deployed) ·  · API: <https://docs.rs/katakuri> · Contracts: [`docs/plans/`](docs/plans/) · [Roadmap](docs/ROADMAP.md) · [Critique](docs/critique.md) · [Changelog](CHANGELOG.md).
+Book: mdBook sources in [`book/`](book/), built and deployed to Netlify on each release tag · API: <https://docs.rs/katakuri> · Optimizer-state convention: [`docs/optimizer-state-convention.md`](docs/optimizer-state-convention.md) · Contracts: [`docs/plans/`](docs/plans/) · [Roadmap](docs/ROADMAP.md) · [Critique](docs/critique.md) · [Changelog](CHANGELOG.md).
 
 ## Development
 
